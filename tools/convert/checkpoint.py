@@ -67,7 +67,10 @@ class Checkpoint:
         self.text = self.config.get("text_config", self.config)
         self.files = sorted(self.dir.glob("*.safetensors")) + sorted(self.dir.glob("tensors/*.safetensors"))
         shard = r"model\.safetensors" if single else r"model-\d+-of-\d+\.safetensors"
-        self.shards = [p for p in self.files if re.fullmatch(shard, p.name)]
+        # the shards: by their names, or the files model.safetensors.index.json maps tensors to
+        index = self.dir / "model.safetensors.index.json"
+        listed = set(json.loads(index.read_text(encoding="utf-8")).get("weight_map", {}).values()) if index.is_file() else set()
+        self.shards = [p for p in self.files if re.fullmatch(shard, p.name) or p.name in listed]
         if not self.shards:
             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
         side = side or {}

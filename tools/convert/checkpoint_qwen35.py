@@ -168,9 +168,10 @@ class Plan:
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
             if gname == "output.weight" and form == "FP4" and dt == "BF16":
-                form = "FP4Q" if head == "nvfp4" else "F8Q"   # a BF16 head: rounded once to FP8 rows or NVFP4
-            elif gname == "output.weight" and head == "fp8":
-                raise S.ConvertError(f"--head fp8 rounds a BF16 head; {k} is {dt}")
+                # a BF16 head: rounded once to FP8 rows (the default) or NVFP4, or Q8_0
+                form = "FP4Q" if head == "nvfp4" else "Q8" if head == "q8" else "F8Q"
+            elif gname == "output.weight" and head in ("fp8", "q8"):
+                raise S.ConvertError(f"--head {head} rounds a BF16 head; {k} is {dt}")
             if form == "FP4" and not packed:
                 raise S.ConvertError(f"{k} is {dt}; NVFP4 codes are U8")
             cols = shape[1] * 2 if packed and len(shape) == 2 else shape[-1]
@@ -190,7 +191,7 @@ class Plan:
                 raise S.ConvertError(f"{k} is {dt}; projections are read from FP8 or BF16")
             if form == "BF16" and packed and len(shape) != 2:
                 raise S.ConvertError(f"{k}: NVFP4 codes of shape {shape}")
-            if form in ("F32", "BF16") and dt != "BF16" and not (form == "BF16" and packed):
+            if form in ("F32", "BF16") and dt != "BF16" and not (form == "BF16" and packed) and not (form == "F32" and dt == "F32"):
                 raise S.ConvertError(f"{k} is {dt}, expected BF16")
             if gname in self.tensors:
                 raise S.ConvertError(f"two checkpoint tensors map to {gname}")
@@ -499,7 +500,8 @@ def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ metadata
-def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = C.QWEN35_HF_SPLIT) -> dict:
+def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = C.QWEN35_HF_SPLIT,
+             pre_name: str = "qwen35") -> dict:
     c, tc = ck.config, ck.text
     A = arch + "."
     d = ck.dir
@@ -558,7 +560,7 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
         "general.file_type": 40,
         "general.quantization_version": 2,
     })
-    kv.update(C.tokenizer_kv(ck, split=split))
+    kv.update(C.tokenizer_kv(ck, pre_name, split))
     return kv
 
 

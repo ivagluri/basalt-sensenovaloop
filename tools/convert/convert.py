@@ -80,8 +80,11 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
                      tower an mmproj GGUF; tokenizer and metadata from the checkpoint's files. Everything comes from DIR.
   --drafter DIR      z-lab's DFlash 2 block drafter for the model (z-lab/Qwen3.8-27B-DFlash2), added as dflash.* tensors;
                      with a gemma4 checkpoint, Google's assistant drafter (google/gemma-4-*-it-assistant) as assistant.*
-  --head fp8|nvfp4   a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default) or rounded once
-                     to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
+  --head fp8|nvfp4|q8  a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default), rounded once
+                     to NVFP4 (UE4M3 scale of least squared error per 16 values) or to Q8_0; a head already NVFP4 is kept
+  A SenseNova Loop checkpoint (model_type sensenova_loop; tools/convert/checkpoint_sensenova_loop.py) converts the same
+  way as a sensenova_loop pack, a BF16 one's projections Q8_0: its loop, its hyper-connection routers (FP32) and its YaRN
+  rope as the checkpoint gives them; its pack drafts with the MTP layer (no --drafter yet).
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
 
@@ -1240,9 +1243,9 @@ def main():
                     help="with an inkling2 --checkpoint: store the fused attention projections (q, k, v, output, gate, "
                          "rel, sink) as BF16 instead of Q8_0, so the pack carries the trunk losslessly; decode then "
                          "reads twice the trunk bytes")
-    ap.add_argument("--head", choices=("fp8", "nvfp4"),
+    ap.add_argument("--head", choices=("fp8", "nvfp4", "q8"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
-                         "(default) or to NVFP4")
+                         "(default), to NVFP4, or to Q8_0")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
@@ -1363,6 +1366,10 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "sensenova_loop":
+            import checkpoint_sensenova_loop as L
+            L.build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
