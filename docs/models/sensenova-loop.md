@@ -73,6 +73,12 @@ one, its prompt read from the cache (225 tokens/s), against about 5.6 s without 
 1.56 s and 1.22 s. Drafted output is
 plain decoding's, token for token, on eight chat prompts with thinking on and off.
 
+With `--kv nvfp4 --max-context 131072` (the context fits the 16 GB card beside the drafter), greedy, 256 tokens, each
+prompt read fresh (the server's own rates): 170 tokens/s after 49 tokens; 4,401 tokens/s reading 4,757 and 254
+generating; 4,165 reading 21,851 and 142 generating (the fork's earlier build: 164, 210 and 152). `--spec 8` gives
+176, 226 and 144. The same 21,851-token conversation continued from the prompt cache generates at 113 (drafts kept 32%
+against 44%): restored, the full-attention layer reads only the last 2,304 cells, as above.
+
 ## Measured
 
 On an RTX 5070 Ti (Linux, CUDA 13.4), the Q8_0 pack:
