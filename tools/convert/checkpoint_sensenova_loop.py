@@ -119,9 +119,11 @@ class LoopPlan(Q.Plan):
         kv.update(loop_kv(self.ck, A))
         return kv
 
+    def layer_visits(self):
+        loop = loop_kv(self.ck, ARCH + ".")
+        n = int(self.ck.text["num_hidden_layers"])
+        return n + (loop[ARCH + ".loop.count"] - 1) * (loop[ARCH + ".loop.end"] - loop[ARCH + ".loop.start"])
+
 
 def build(a, Job, fingerprint, die) -> None:
-    if getattr(a, "drafter", None):
-        die("--drafter: a sensenova_loop pack drafts with its MTP layer for now (the DFlash 2 drafter's visits and "
-            "whole-context layers are not converted yet)")
     Q.build(a, Job, fingerprint, die, LoopPlan)

@@ -54,8 +54,9 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         }, [&] { win_ffn(m, L, T, s); });
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
-    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
+    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type) || final_tap(m);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
+    if (final_tap(m)) win_tap_final(m, b.xn, st.dacc, T, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
 }
 

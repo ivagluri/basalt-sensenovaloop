@@ -112,6 +112,19 @@ public:
     // conversation's.
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
+    // Ring `p` of layer l (K or V): a ring of dctx_cap cells whole; a wider one (a layer of its own, longer window) the
+    // slots of cells [pos - dctx_cap, pos), in one or two parts, so a restore gives that layer the others' context.
+    void ring_regions(uint16_t* p, size_t l, int64_t pos, core::RunningState& s) const {
+        const int64_t cap = st_.dcap[l], n = st_.dctx_cap;
+        if (cap == n) {
+            s.regions.push_back({p, block_ring_bytes()});
+            return;
+        }
+        const size_t row = (size_t) m_.w.dflash.n_kv * m_.w.dflash.head_dim;
+        const int64_t s0 = std::max<int64_t>(pos - n, 0) % cap, first = std::min<int64_t>(n, cap - s0);
+        s.regions.push_back({p + (size_t) s0 * row, (size_t) first * row * sizeof(uint16_t)});
+        if (first < n) s.regions.push_back({p, (size_t) (n - first) * row * sizeof(uint16_t)});
+    }
     size_t running_bytes() const override;
     // session_state.cpp
     Result running_state(int64_t pos, bool save, core::RunningState& s) override;

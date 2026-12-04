@@ -55,7 +55,7 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
     for (int k = 0; k < S; ++k) max_n = std::max(max_n, segs[k].T);
     uint64_t need_xn = 0;
     if (m.lb == 0) {
-        bool xn = !on_wg(m.wd.head.type);
+        bool xn = !on_wg(m.wd.head.type) || final_tap(m);
         for (int k = 0; k < S && !xn; ++k) xn = segs[k].st->hid != nullptr;
         need_xn = xn ? 1u : 0u;
     }
@@ -99,9 +99,10 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             }, [&] { win_ffn(m, L, rows, s); });
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
-        bool need_xn = !on_wg(w.head.type);
+        bool need_xn = !on_wg(w.head.type) || final_tap(m);
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
         prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        if (final_tap(m)) win_tap_final(m, b.xn, b.dacc, rows, s);
     }
 }
 

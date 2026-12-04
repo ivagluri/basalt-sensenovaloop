@@ -19,11 +19,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // the drafter's state, the logits and the picks on the card that holds layer 0
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
     size_t blockbytes = 0;
-    if (block) {
-        const BlockDrafter& bd = m.w.dflash;
-        blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
-                      (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
-    }
+    if (block) blockbytes = block_session_bytes(g, m.w.dflash);
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     const bool alt = !pooled || m.sessions_made++ == 0;
@@ -147,8 +143,9 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         const BlockDrafter& bd = m.w.dflash;
         st.dctx_cap = bd.window + 256;
         for (size_t l = 0; l < bd.layers.size(); ++l) {
-            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
-            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
+            st.dcap.push_back(bd.ring_cells(l));
+            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
+            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
         }
         st.dacc = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.dids = st.arena.take<int32_t>(kWindow);

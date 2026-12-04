@@ -54,7 +54,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     cudaMemcpyAsync(b.tok, tok, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.bpos, p3, (size_t) R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const bool use_tree0 = S == 1 && bd.sel_u_scale != nullptr && sts[0]->dtree != nullptr && sts[0]->dgreedy;
-    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
+    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.narrowest_window() >= m.o.max_context && sts[0]->dctx_from == 0 &&
                              widths[0] == bd.block && sts[0]->dtemp == 0.0f;
     if (can_capture) {
         const int32_t first[2] = {(int32_t) pos[0], 0};
@@ -90,17 +90,17 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             const int B = widths[k];
             kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * KV, b.bv + q0 * KV, D.q_norm, D.k_norm, bd.eps, rope,
                                      b.bpos + q0 * 3, B, bd.n_head, bd.n_kv, b.bqo + q0 * AQ, st.dk[l], st.dv[l], pos[k], s,
-                                     bd.head_dim, false, st.dctx_cap, captured ? b.pos0 : nullptr);
+                                     bd.head_dim, false, st.dcap[l], captured ? b.pos0 : nullptr);
             gs[k].k_cache = st.dk[l];
             gs[k].v_cache = st.dv[l];
             gs[k].pos0 = pos[k];
             gs[k].T = B;
             gs[k].hi = pos[k] + B;
-            gs[k].window = bd.window;
-            gs[k].cap = st.dctx_cap;
+            gs[k].window = bd.layer_window(l);
+            gs[k].cap = st.dcap[l];
             gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
             gs[k].pos_dev = captured ? b.pos0 : nullptr;
-            cells = std::max<int64_t>(cells, st.dctx_cap);
+            cells = std::max<int64_t>(cells, st.dcap[l]);
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         kernels::gqa_window_attn_segs(b.bqo, bd.n_head, bd.n_kv, bd.head_dim, gs, S, b.battn, cells, b.bao, s, true);

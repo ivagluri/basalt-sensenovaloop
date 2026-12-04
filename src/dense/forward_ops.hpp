@@ -773,6 +773,16 @@ static inline void win_tap(Model& m, size_t j, const uint16_t* rows16, float* da
     if (j > 0) kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
 }
 
+// Whether the block drafter reads the target's final normed rows (BlockDrafter::final_norm), which the head's input then keeps.
+static inline bool final_tap(const Model& m) { return m.o.drafter == Drafter::Block && m.bd_dec.final_norm; }
+
+// That last feature: the final normed rows `xn` through the projection's last block, added into `dacc`.
+static inline void win_tap_final(Model& m, const float* xn, float* dacc, int T, cudaStream_t s) {
+    const Linear& fc = m.bd_dec.fc[m.bd_dec.target_layers.size()];
+    prod(m, fc, wact(m, xn, fc.type, fc.cols, T, s), m.ws.tmp, T, s);
+    kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
+}
+
 // A window's layers [m.lb, m.le) of `rows` rows in m.ws.x, the drafter's features of its target layers into `dacc`; on a layer
 // split, each card takes the residual from the card before it and hands its own to the next (SplitHand).  A middle card
 // waits for the card after it and splices that card's rows into the hand the card before it is waiting on.  `layer` runs

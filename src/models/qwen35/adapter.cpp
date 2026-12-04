@@ -39,7 +39,7 @@ public:
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return has_drafter(o.model) ? default_spec() : 0;
+        return has_drafter(o.model) ? default_spec(o.model) : 0;
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
@@ -70,7 +70,7 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
-        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec(o.model) : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
             o.spec = 0;
@@ -80,8 +80,19 @@ public:
 
 private:
     static constexpr int kMaxRunning = 64;
-    // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    int default_spec() const { return variant_ ? variant_->mtp_spec : moe_ ? 8 : 16; }
+    // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter; a
+    // variant's MTP layer has its own (a block drafter, the dense default)
+    int default_spec(const std::string& path) const {
+        if (moe_) return 8;
+        return variant_ && !has_tensor(path, "dflash.fc.0.weight") ? variant_->mtp_spec : 16;
+    }
+    static bool has_tensor(const std::string& path, const char* name) {
+        core::ModelFile file;
+        std::string err;
+        if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
+        const core::Json* t = file.meta().get("tensors");
+        return t != nullptr && t->get(name) != nullptr;
+    }
     static bool has_drafter(const std::string& path) {
         core::ModelFile file;
         std::string err;
