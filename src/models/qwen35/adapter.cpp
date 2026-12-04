@@ -4,6 +4,7 @@
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
@@ -103,7 +104,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
-    o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
+    o.arch = arch_of(gg);
     return o;
 }
 
@@ -136,6 +137,7 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
 
 class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
 public:
+    explicit Loaded(const Variant* v) : variant_(v) {}
     ~Loaded() override {
         model_.reset();
         for (auto& [dev, b] : blocks_) {
@@ -195,7 +197,7 @@ private:
         const std::string& path = req.paths.front();
         const GgufFile gg(path);
         desc_ = describe_meta(gg);
-        dense::Geometry g = geometry(gg, err);
+        dense::Geometry g = variant_ ? variant_->geometry(gg, err) : geometry(gg, err);
         if (!err.empty()) return false;
         if (req.spec > 16 && g.n_embd != 5120) {
             err = "qwen35: verification windows past 16 rows require embedding width 5120";
@@ -204,7 +206,7 @@ private:
         // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
         g.rope.scaling.freq_base = g.rope.theta;
         g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-        if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
+        if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, arch_of(gg)), req.max_context, "basalt qwen35", g.rope.scaling,
                                          err)) {
             err = "qwen35: " + err;
             return false;
@@ -223,8 +225,15 @@ private:
         }
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
         moe_ = is_moe(gg);
+        // a looped model or one with hyper-connections: one card, and the pack's MTP layer as its drafter
+        const bool looped = !g.physical.empty() || g.hc_streams;
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-                                       req.diag_mtp_drafter);
+                                       req.diag_mtp_drafter || looped);
+        if (looped && (req.gpus.cards.size() > 1 || o.drafter == dense::Drafter::Block)) {
+            err = desc_.arch + ": one card and the pack's MTP drafter only (it runs some layers more than once); "
+                  "--spec 0 drafts nothing";
+            return false;
+        }
         // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
         // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
         o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
@@ -290,9 +299,9 @@ private:
         // a layer split's later layers go to the card that holds them (their own weights there; the other cards' entries empty)
         dense::Weights peer_w;
         std::vector<dense::Weights> chain_w(many ? bounds_.size() - 1 : 0);
-        for (int il = 0; il < g.n_layers; ++il) {
+        for (int il = 0; il < g.stored_layers(); ++il) {   // the stored layers (a looped model's visits run them again)
             dense::Layer L, P;
-            L.kind = P.kind = g.kinds[(size_t) il];
+            L.kind = P.kind = g.stored_kind(il);
             int owner = 0;
             if (many && il >= bounds_[1]) {
                 int c = 1;
@@ -540,7 +549,7 @@ private:
         const int C = g.conv_channels(), VD = g.value_width(), HV = g.gdn_v_heads, AQ = g.n_head * g.head_dim;
         const int KV = g.n_kv * g.head_dim;
         const std::string p = "blk." + std::to_string(il) + ".";
-        L.kind = g.kinds[(size_t) il];
+        L.kind = g.stored_kind(il);
         L.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
         L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
         if (!L.attn_norm || !L.ffn_norm) return false;
@@ -561,6 +570,16 @@ private:
             L.q_norm = floats(gg, p + "attn_q_norm.weight", g.head_dim, err);
             L.k_norm = floats(gg, p + "attn_k_norm.weight", g.head_dim, err);
             if (!L.q_norm || !L.k_norm) return false;
+        }
+        if (g.hc_streams && il >= g.hc_begin && il < g.hc_end) {   // hyper-connections: per sublayer a router [8][2 H] and its bias
+            const int64_t n = (int64_t) kernels::kHc2Coef * 2 * H;
+            L.hc.attn_w = floats(gg, p + "hc_attn_fn.weight", n, err);
+            L.hc.attn_b = floats(gg, p + "hc_attn_fn.bias", kernels::kHc2Coef, err);
+            L.hc.ffn_w = floats(gg, p + "hc_ffn_fn.weight", n, err);
+            L.hc.ffn_b = floats(gg, p + "hc_ffn_fn.bias", kernels::kHc2Coef, err);
+            if (!L.hc.attn_w || !L.hc.attn_b || !L.hc.ffn_w || !L.hc.ffn_b) return false;
+            L.hc.enter = il == g.hc_begin;
+            L.hc.leave = il == g.hc_end - 1;
         }
         if (moe_) return moe_ffn(gg, g, p, il, L, err);
         if (!linear(gg, p + "ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up", g.n_ff, H, L.up, err) ||
@@ -828,6 +847,7 @@ private:
     uint64_t dev_bytes_ = 0;
     void* embd_ = nullptr;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    const Variant* variant_ = nullptr;   // a model on these layers that registers through this adapter (adapter.hpp)
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
@@ -850,15 +870,17 @@ private:
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(bool moe) : moe_(moe) {}
-    const char* arch() const override { return moe_ ? "qwen35moe" : "qwen35"; }
-    std::string validate(const GgufFile& g) const override { return validate_meta(g); }
+    explicit Adapter(bool moe, const Variant* v = nullptr) : moe_(moe), variant_(v) {}
+    const char* arch() const override { return variant_ ? variant_->arch : moe_ ? "qwen35moe" : "qwen35"; }
+    std::string validate(const GgufFile& g) const override { return variant_ ? variant_->validate(g) : validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Loaded>(); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Loaded>(variant_); }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
-    PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
+    PreTokenizer pretokenizer() const override {
+        return variant_ ? variant_->pretok : PreTokenizer{"qwen35", program::tokenizer::pretok_qwen35};
+    }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
@@ -874,7 +896,8 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override { return variant_ && variant_->one_card ? program::GpuModes{0, 0, 0} : program::GpuModes{2, 8, 0}; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         (void) code;
@@ -934,7 +957,7 @@ public:
 private:
     static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    int default_spec() const { return moe_ ? 8 : 16; }
+    int default_spec() const { return variant_ ? variant_->mtp_spec : moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {
         core::ModelFile file;
         std::string err;
@@ -942,14 +965,18 @@ private:
         const core::Json* t = file.meta().get("tensors");
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
-    const char* model_name(const core::Json&) const override { return moe_ ? "Qwen3.6-35B-A3B" : "Qwen3.8-27B"; }
+    const char* model_name(const core::Json&) const override {
+        return variant_ ? variant_->name : moe_ ? "Qwen3.6-35B-A3B" : "Qwen3.8-27B";
+    }
     bool moe_;
+    const Variant* variant_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
 std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
+std::unique_ptr<model::ModelAdapter> make_variant_adapter(const Variant* v) { return std::make_unique<Adapter>(false, v); }
 
 }  // namespace basalt::models::qwen35
 

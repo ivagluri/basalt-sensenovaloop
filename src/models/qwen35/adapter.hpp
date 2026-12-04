@@ -1,12 +1,29 @@
 // src/models/qwen35/adapter.hpp - the qwen35 (Qwen3.5-family dense hybrid) adapter.
 #pragma once
 
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/dense/model.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <memory>
+#include <string>
 
 namespace basalt::models::qwen35 {
 std::unique_ptr<model::ModelAdapter> make_adapter();
 /// The routed-expert variant (`qwen35moe`: the same hybrid layers with a routed-expert FFN), registered as `qwen35moe` from this library.
 std::unique_ptr<model::ModelAdapter> make_moe_adapter();
+
+/// A model on the qwen35 layers (the pack's tensors and keys named as qwen35's, its keys under its own `<arch>.` prefix) that
+/// its own library registers through this adapter: what differs from qwen35's.  The adapter keeps the pointer.
+struct Variant {
+    const char* arch = "";                            ///< general.architecture
+    const char* name = "";                            ///< the model's name
+    model::ModelAdapter::PreTokenizer pretok;
+    int mtp_spec = 16;                                ///< the default window with the pack's MTP layer
+    bool one_card = false;                            ///< no gpu-mode peer or split
+    std::string (*validate)(const GgufFile&) = nullptr;
+    /// The dense stack's geometry from the pack (qwen35's geometry() and what the variant lays over it); empty err when whole.
+    dense::Geometry (*geometry)(const GgufFile&, std::string& err) = nullptr;
+};
+std::unique_ptr<model::ModelAdapter> make_variant_adapter(const Variant* v);
 }  // namespace basalt::models::qwen35

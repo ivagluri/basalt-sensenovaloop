@@ -420,7 +420,7 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_SENSENOVA_LOOP)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
@@ -598,6 +598,22 @@ if(BASALT_MODEL_QWEN35MOE)
 # qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
 add_library(model_qwen35moe INTERFACE)
 target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
+endif()
+
+if(BASALT_MODEL_SENSENOVA_LOOP)
+# SenseNova Loop: the qwen35 layers with a loop and two-stream hyper-connections, loaded by the qwen35 adapter (a variant)
+add_library(model_sensenova_loop STATIC src/models/sensenova_loop/adapter.cpp)
+target_include_directories(model_sensenova_loop PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_sensenova_loop PUBLIC model_qwen35)
+if(BUILD_TESTING)
+  # the pack's metadata into the dense geometry: the loop's plan and the hyper-connections (a pack: argument or
+  # BASALT_SENSENOVA_LOOP_PACK; skipped without one)
+  add_executable(sensenova_loop_meta_test src/models/sensenova_loop/meta_test.cpp)
+  target_include_directories(sensenova_loop_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(sensenova_loop_meta_test PRIVATE dense model_file warnings)
+  basalt_gpu_test(NAME sensenova_loop_meta_test COMMAND sensenova_loop_meta_test)
+  set_tests_properties(sensenova_loop_meta_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
@@ -1143,7 +1159,7 @@ if(BASALT_MODEL_QWEN4EXP)
 target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
 endif()
 target_link_libraries(serve_shared PUBLIC vision_core)
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_SENSENOVA_LOOP)
   target_link_libraries(dense PUBLIC vision_cuda)
 endif()
 if(BUILD_TESTING)

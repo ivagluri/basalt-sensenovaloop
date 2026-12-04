@@ -56,6 +56,11 @@ int main() {
 #else
     expect("qwen35moe", false);
 #endif
+#ifdef BASALT_MODEL_SENSENOVA_LOOP
+    expect("sensenova_loop", true);
+#else
+    expect("sensenova_loop", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries

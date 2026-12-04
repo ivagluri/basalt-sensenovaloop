@@ -34,9 +34,12 @@ inline bool is_moe(const GgufFile& g) {
     const MetaValue* a = g.get("general.architecture");
     return a != nullptr && a->s == "qwen35moe";
 }
-inline const MetaValue* key(const GgufFile& g, const char* suffix) {
-    return g.get(std::string(is_moe(g) ? "qwen35moe." : "qwen35.") + suffix);
+/// The pack's architecture id, its metadata keys' prefix (`qwen35`, `qwen35moe`, or a variant's: adapter.hpp's Variant).
+inline std::string arch_of(const GgufFile& g) {
+    const MetaValue* a = g.get("general.architecture");
+    return a != nullptr ? a->s : std::string("qwen35");
 }
+inline const MetaValue* key(const GgufFile& g, const char* suffix) { return g.get(arch_of(g) + "." + suffix); }
 inline uint64_t key_u(const GgufFile& g, const char* suffix) {
     const MetaValue* v = key(g, suffix);
     return v ? v->u : 0;
@@ -64,7 +67,7 @@ inline std::string validate_meta(const GgufFile& g) {
 
 inline model::ModelDesc describe_meta(const GgufFile& g) {
     model::ModelDesc d;
-    d.arch = is_moe(g) ? "qwen35moe" : "qwen35";
+    d.arch = arch_of(g);
     d.n_layers = (int64_t) key_u(g, "block_count");
     d.n_embd = (int64_t) key_u(g, "embedding_length");
     d.context_length = (int64_t) key_u(g, "context_length");
