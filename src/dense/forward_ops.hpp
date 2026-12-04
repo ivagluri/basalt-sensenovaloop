@@ -8,6 +8,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -90,6 +91,34 @@ static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, flo
     return wact(m, xn, type, cols, T, s);
 }
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
+// A sublayer with hyper-connections (Layer::hc) reads its input from the residual rows like any other, then the rows are
+// zeroed once its norm has read them: the output projection's add (in fp32, rounded once) leaves its output alone there,
+// bf16(out), for hc2_merge.
+static inline void branch_out(uint16_t* x, int64_t rows, int H, cudaStream_t s) {
+    cudaMemsetAsync(x, 0, (size_t) rows * H * sizeof(uint16_t), s);
+}
+// One layer of `rows` rows in the BF16 residual x: its mixer then its FFN, around each a hyper-connection router and merge
+// when the layer has them (the streams xs, the coefficients hc).
+template <class MixerFn, class FfnFn>
+static inline void run_layer(const Model& m, const Layer& L, uint16_t* x, uint16_t* xs, float* hc, int rows, cudaStream_t s,
+                             MixerFn mixer, FfnFn ffn) {
+    if (!L.hc.attn_w) {
+        mixer();
+        ffn();
+        return;
+    }
+    const int H = m.g.n_embd;
+    kernels::Hc2Args a;
+    a.n_embd = H;
+    a.iters = m.g.hc_iters;
+    a.pre_scale = m.g.hc_pre_scale;
+    kernels::hc2_pre(xs, x, L.hc.enter, L.hc.attn_w, L.hc.attn_b, rows, a, hc, x, s);
+    mixer();
+    kernels::hc2_merge(xs, x, hc, rows, H, false, x, s);
+    kernels::hc2_pre(xs, x, false, L.hc.ffn_w, L.hc.ffn_b, rows, a, hc, x, s);
+    ffn();
+    kernels::hc2_merge(xs, x, hc, rows, H, L.hc.leave, x, s);
+}
 static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     const int H = m.g.n_embd;
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
@@ -303,6 +332,7 @@ static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc
     const int H = g.n_embd;
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
+    if (L.hc.attn_w) branch_out(b.x, T, H, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, b.pos0, q8, far_kv);
@@ -321,6 +351,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
+    if (L.hc.attn_w) branch_out(b.x, T, H, s);
     float* qkv = b.rec_qkv + (size_t) gi * m.rows * C;   // a lone window's rows from row 0 (rec_row)
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     kernels::DecRecArgs a = gdn_args(m, L);
@@ -427,6 +458,7 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
     const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
+    if (L.hc.ffn_w) branch_out(b.x, T, H, s);
     if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
         prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, nullptr, T, s, b.hq);
         prod_add(m, L.down, b.hq, b.x, T, s);
@@ -544,6 +576,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         };
         if (f8) prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, nullptr, s);
         else prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
+        if (L.hc.attn_w) branch_out(residual(b), T, H, s);
         if (cells_only) {
             if (f8) {
                 const prefill::fp8::Segment seg[2] = {f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
@@ -588,6 +621,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         return;
     }
     kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    if (L.hc.attn_w) branch_out(residual(b), T, H, s);
     if (cells_only) {
         chunk_act(m, b.xn, L.k.type, H, T, s);
         gemm(m, L.k, b.k, T, s);
@@ -632,6 +666,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
             prefill::fp4_dense::product_bf16(L.qkv.w, L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
             prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
         }
+        if (L.hc.attn_w) branch_out(residual(b), T, H, s);
         kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
         if (f8) {
             kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
@@ -646,6 +681,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
     }
     {
         kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+        if (L.hc.attn_w) branch_out(residual(b), T, H, s);
         chunk_act(m, b.xn, L.qkv.type, H, T, s);
         gemm(m, L.qkv, b.qkv, T, s);
         if (L.z.type != L.qkv.type) chunk_act(m, b.xn, L.z.type, H, T, s);
@@ -679,6 +715,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
         uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
         prefill::fp4_dense::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
+        if (L.hc.ffn_w) branch_out(residual(b), T, H, s);
         prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
                                    b.hmax);
         prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
@@ -688,6 +725,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     if (all_f8({&L.gate, &L.up, &L.down})) {
         // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
         prefill::fp8::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.xq, nullptr, s);
+        if (L.hc.ffn_w) branch_out(residual(b), T, H, s);
         const prefill::fp8::Segment seg[2] = {f8_seg(L.gate, b.g), f8_seg(L.up, b.u)};
         prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::Store, s);
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, g.n_ff, g.n_ff, s);
@@ -696,6 +734,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         return;
     }
     kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+    if (L.hc.ffn_w) branch_out(residual(b), T, H, s);
     chunk_act(m, b.xn, L.gate.type, H, T, s);
     gemm(m, L.gate, b.g, T, s);
     if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
@@ -821,6 +860,7 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
     const int H = g.n_embd;
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
+    if (L.hc.attn_w) branch_out(b.x, rows, H, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
     // every segment's queries and cache cells in one launch, then every segment's attention in one launch
     const kernels::AttnBatchMeta* meta = batch_ameta(m);

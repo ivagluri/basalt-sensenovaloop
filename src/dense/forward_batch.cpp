@@ -18,6 +18,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
+    if (L.hc.attn_w) branch_out(b.x, rows, H, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.qkv = b.rq;
     a.single_in_place = true;   // a one-row segment's state goes straight back (stage_batch marks its session)
@@ -91,10 +92,11 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         if (m.lb == 0) embed_rows(m, b.tok, rows, s);
         // the block drafter's features packed in b.dacc until Session::batch_take copies each session's rows
         window_layers(m, rows, b.dacc, [&](int il) {
-            const Layer& L = w.layers[(size_t) il];
-            if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
-            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
-            win_ffn(m, L, rows, s);
+            const Layer& L = w.layers[(size_t) g.layer_of(il)];
+            run_layer(m, L, b.x, b.xs, b.hcoef, rows, s, [&] {
+                if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
+                else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
+            }, [&] { win_ffn(m, L, rows, s); });
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);
