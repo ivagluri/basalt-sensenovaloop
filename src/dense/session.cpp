@@ -1469,7 +1469,7 @@ private:
             if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
         }
         if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
-            *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};
+            *hist_out_ = {&st_, (int) n, pend_pos_, pend_pos_ > 0 && st_.tail_cell == pend_pos_ - 1};
             st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)
             st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
             return {};
@@ -1477,7 +1477,7 @@ private:
         if (drafter_ && n > 0) {
             // the drafter's history: the waiting row with the window's first token, then each kept row with the next
             std::string err;
-            if (st_.tail_cell == pend_pos_ - 1 &&
+            if (pend_pos_ > 0 && st_.tail_cell == pend_pos_ - 1 &&   // (at cell 0, -1 is no waiting row)
                 !mtp_window(m_, st_, st_.tail, st_.win_tok, 1, pend_pos_ - 1, nullptr, nullptr, err, st_.tail_pos3))
                 return fail(err);
             if (n > 1 && !mtp_window(m_, st_, st_.hid, st_.win_tok + 1, (int) n - 1, pend_pos_, nullptr, nullptr, err)) return fail(err);
