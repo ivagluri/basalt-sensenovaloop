@@ -42,15 +42,16 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
     if (m.lb == 0) embed_rows(m, b.tok, T, s);
     window_layers(m, T, st.dacc, [&](int il) {
-        const Layer& L = w.layers[(size_t) il];
-        if (L.kind == Mixer::Gdn) {
-            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
-        } else {
-            const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
-                     tree ? tree->mask : nullptr);
-        }
-        win_ffn(m, L, T, s);
+        const Layer& L = w.layers[(size_t) g.layer_of(il)];
+        run_layer(m, L, b.x, b.xs, b.hcoef, T, s, [&] {
+            if (L.kind == Mixer::Gdn) {
+                win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
+            } else {
+                const int ai = m.attn_index[(size_t) il];
+                win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
+                         tree ? tree->mask : nullptr);
+            }
+        }, [&] { win_ffn(m, L, T, s); });
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
