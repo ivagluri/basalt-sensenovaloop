@@ -1,3 +1,5 @@
+> **basalt-sensenovaloop:** this fork adds [SenseNova-Loop-9B](https://github.com/OpenSenseNova/SenseNova-Loop) to Basalt (ported onto the current `qwen35` stack, not yet re-tested on a GPU). What it runs, how to build and convert, and what it changes: [FORK.md](FORK.md). The rest of this README is Basalt's own.
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs

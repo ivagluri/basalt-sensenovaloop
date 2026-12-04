@@ -1,0 +1,58 @@
+# basalt-sensenovaloop
+
+A fork of [Basalt](https://github.com/jesdga95/basalt) that adds
+[SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B): a dense 9B model whose middle 24 layers run twice
+(56 layer passes a token) with two-stream hyper-connections. It is an experiment, not part of Basalt and not supported by
+its maintainers. The model's own project, with its code, architecture and evaluations:
+[OpenSenseNova/SenseNova-Loop](https://github.com/OpenSenseNova/SenseNova-Loop).
+
+The fork is a small set of commits on Basalt's `main`. The model runs as a variant of Basalt's `qwen35` adapter, so
+everything else in Basalt is unchanged.
+
+**Status:** this port is not yet built or run on a GPU. The fork's earlier build, before Basalt shipped `qwen35`, ran
+the model on an RTX 5070 Ti; its numbers are in the [model guide](docs/models/sensenova-loop.md), to be repeated on this
+port. The official DFlash 2 drafter is not ported yet, so the pack drafts with its MTP layer.
+
+## Quick start
+
+```sh
+git clone https://github.com/ivagluri/basalt-sensenovaloop && cd basalt-sensenovaloop
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=sensenova_loop
+cmake --build build -j
+pip install -r requirements.txt
+
+hf download sensenova/SenseNova-Loop-9B --revision 3cc220e9c14bd7a74813c1299765e22147b1a3d5 --local-dir models/SenseNova-Loop-9B
+python3 tools/convert/convert.py --checkpoint models/SenseNova-Loop-9B --head q8 \
+    --name "SenseNova-Loop-9B Q8_0" --out models/SenseNova-Loop-9B-Q8_0.basalt
+bin/basalt serve models/SenseNova-Loop-9B-Q8_0.basalt
+```
+
+`-DBASALT_MODELS=sensenova_loop` compiles the `qwen35` adapter it runs on, without registering `qwen35` packs (add
+`qwen35` to the list for those). The model guide, with the architecture and
+the earlier measurements: [docs/models/sensenova-loop.md](docs/models/sensenova-loop.md).
+
+## Limits
+
+- One GPU: the loop runs some layers twice, so Basalt's two-card modes are refused.
+- MTP drafting only; `--drafter` is refused by the converter until DFlash 2 is ported.
+- Images and video use the 27B's vision path and are not checked against the reference; several slots at once are
+  untested.
+
+## What the fork changes in Basalt
+
+Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
+`tools/convert/checkpoint_sensenova_loop.py`. In shared code, each change is meant to be inert for the models Basalt ships:
+
+- `src/dense`: a layer plan (layer visits over stored layers, each visit with its own KV and recurrent state) and
+  two-stream hyper-connections around each sublayer (`src/kernels/cuda/mhc2.cu`); both are refused with experts or a
+  second card.
+- `src/models/qwen35`: a `Variant` hook (architecture name, pre-tokenizer, MTP window, one card, metadata check and layer
+  plan), and keys read under the pack's own architecture name.
+- The GDN window kernel at width 4096 (32 value heads); the tokenizer's `qwen2` split, in the engine and in
+  `tools/tokenizer.py`.
+- The converter: `--head q8`, F32 tensors kept as F32, and shards found through `model.safetensors.index.json`.
+
+## Licences and credits
+
+Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova). The implementation follows the checkpoint's
+own remote code.
