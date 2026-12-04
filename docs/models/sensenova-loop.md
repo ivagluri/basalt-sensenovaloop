@@ -55,8 +55,10 @@ need some layers on both cards.
 ## Drafting
 
 The checkpoint's MTP layer, on by default with `--spec 3`. Each MTP draft reads the whole head, and past the second
-position few drafts are kept; on an RTX 5070 Ti (fork build, Q8_0 pack, greedy, 128 tokens): `--spec 3` 1.43 s, `--spec 4`
-1.48 s, `--spec 2` 1.63 s, `--spec 0` 2.74 s, `--spec 16` 2.76 s. Drafted output is plain decoding's, token for token.
+position few drafts are kept; on an RTX 5070 Ti (Q8_0 pack, greedy, 128 tokens after a 49-token coding prompt, through
+the server): `--spec 4` 1.47 s, `--spec 3` 1.53 s, `--spec 2` 1.69 s, `--spec 0` 2.82 s. Drafted output is plain
+decoding's, token for token. `basalt-bench --seed 1 -r 2` with `--spec 3`: conv 82, struct 106, prose 71 tokens/s
+(drafts kept 56%, 88%, 42%), against the fork's earlier build on the same pack 77, 106 and 68.
 
 The official DFlash 2 block drafter
 ([sensenova/SenseNova-Loop-9B-DFlash2](https://huggingface.co/sensenova/SenseNova-Loop-9B-DFlash2)) is not ported yet. It
@@ -64,17 +66,21 @@ needs two features Basalt's block drafter does not have: the target's final norm
 that attends the whole context. On the fork's build it ran at 164 tokens/s on a short coding prompt and 210 on a
 4,756-token one (RTX 5070 Ti, Q8_0, greedy).
 
-## Measured on the fork's build
+## Measured
 
-On an RTX 5070 Ti, the Q8_0 pack:
+On an RTX 5070 Ti (Linux, CUDA 13.4), the Q8_0 pack:
 
-- Greedy tokens against the BF16 reference (transformers 5.18 and the checkpoint's own remote code, on the CPU): the first
-  generated tokens match; where they part, the reference's top two were tied in BF16, and given Basalt's token the
-  reference's next choices are Basalt's.
-- `--kv fp16` and `--kv int8` give the same tokens on prompts of 1,500 and 4,756 tokens; KL divergence on the 2-chunk
-  base: int8 0.0036 (same top-1 97.65%), nvfp4 0.0103 (95.49%).
-- A prompt reads at about 4,000 tokens/s; decoding without drafting at about 47 tokens/s (Q8_0 reads about 13.8 GB a
-  token).
+- Greedy tokens against the BF16 reference (transformers 5.18 and the checkpoint's own remote code, on the CPU): on a
+  49-token coding prompt all 48 generated tokens match, with `--kv fp16` and `--kv int8`. On a 1,500-token prompt of
+  raw text they part at the fourth token, where the reference's top two are 0.13 nats apart (" of" -1.716, " and"
+  -1.841).
+- `--kv fp16` and `--kv int8` give the same 128 tokens on a 4,757-token prompt; on the 1,500-token prompt they part
+  after about 35 tokens, at the choice of the next item in a list of pictures. KL divergence on the 2-chunk base: int8
+  0.0036 (same top-1 97.65%), nvfp4 0.0103 (95.49%), as the fork's earlier build had them.
+- A prompt reads at about 4,000 tokens/s (16,384 tokens: 4,025 without drafting, 3,932 with); decoding without
+  drafting at 46 tokens/s (Q8_0 reads about 13.8 GB a token).
+- Six requests at once (one of 2,094 prompt tokens, thinking on in two) give each request's own greedy text, with and
+  without drafting: 216 tokens/s in all with `--spec 3`, 159 with `--spec 0`.
 
 Quality against BF16 (wikitext-2 test, 512-token chunks, two chunks: a first look, not the gate's 100):
 
@@ -84,10 +90,9 @@ Quality against BF16 (wikitext-2 test, 512-token chunks, two chunks: a first loo
 | [Kaleto/SenseNova-Loop-9B-NVFP4-MLP](https://huggingface.co/Kaleto/SenseNova-Loop-9B-NVFP4-MLP), converted as it is | 8.2 GiB | 11.956 | 0.0905 | 87.45% |
 | [Kaleto/SenseNova-Loop-9B-NVFP4](https://huggingface.co/Kaleto/SenseNova-Loop-9B-NVFP4), converted as it is | 7.2 GiB | 12.097 | 0.1396 | 86.67% |
 
-## To check on this port
+## Not checked yet
 
-- The kernel parity tests (`mhc2_parity`, `gdn_heads_parity`) and `sensenova_loop_meta_test` against a real pack.
-- Greedy tokens and the KL divergence above, on the same prompts; prompt and decode speed.
 - A `qwen35` pack before and after, unchanged in tokens and speed (the shared changes are meant to be inert for it).
-- Several slots at once: each slot's KV pool cells and recurrent state per visit.
-- Images and video against the reference.
+- The refusal of a second card (measured on a one-card machine).
+- Images and video against the reference: with `--vision dynamic` a photo is described correctly, but no tokens are
+  compared.
