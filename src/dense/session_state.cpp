@@ -20,8 +20,8 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
     if (block_)
         for (size_t l = 0; l < st_.dk.size(); ++l) {
-            s.regions.push_back({st_.dk[l], block_ring_bytes()});
-            s.regions.push_back({st_.dv[l], block_ring_bytes()});
+            ring_regions(st_.dk[l], l, pos, s);
+            ring_regions(st_.dv[l], l, pos, s);
         }
     s.stream = st_.stream;
     s.peer_regions.clear();

@@ -134,8 +134,9 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         const BlockDrafter& bd = m.w.dflash;
         st.dctx_cap = bd.window + 256;
         for (size_t l = 0; l < bd.layers.size(); ++l) {
-            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
-            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
+            st.dcap.push_back(bd.ring_cells(l));
+            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
+            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
         }
         st.dacc = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.dids = st.arena.take<int32_t>(kWindow);

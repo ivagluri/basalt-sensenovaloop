@@ -12,7 +12,8 @@ everything else in Basalt is unchanged.
 **Status:** built and run on an RTX 5070 Ti (Linux, CUDA 13.4). Quality against BF16 matches the fork's earlier build
 (2-chunk KL divergence 0.0032, same top-1 98.24%), and so does speed (about 4,000 tokens/s reading a prompt, 46
 decoding without drafting, 71 to 106 with MTP); numbers in the [model guide](docs/models/sensenova-loop.md#measured).
-The official DFlash 2 drafter is not ported yet, so the pack drafts with its MTP layer.
+With `--drafter`, the pack carries the official DFlash 2 drafter: 157 tokens/s after a short coding prompt and 225
+after a 4,757-token one, against 46 without drafting.
 
 ## Quick start
 
@@ -23,9 +24,10 @@ cmake --build build -j
 pip install -r requirements.txt
 
 hf download sensenova/SenseNova-Loop-9B --revision 3cc220e9c14bd7a74813c1299765e22147b1a3d5 --local-dir models/SenseNova-Loop-9B
-python3 tools/convert/convert.py --checkpoint models/SenseNova-Loop-9B --head q8 \
-    --name "SenseNova-Loop-9B Q8_0" --out models/SenseNova-Loop-9B-Q8_0.basalt
-bin/basalt serve models/SenseNova-Loop-9B-Q8_0.basalt
+hf download sensenova/SenseNova-Loop-9B-DFlash2 --local-dir models/SenseNova-Loop-9B-DFlash2
+python3 tools/convert/convert.py --checkpoint models/SenseNova-Loop-9B --drafter models/SenseNova-Loop-9B-DFlash2 --head q8 \
+    --name "SenseNova-Loop-9B Q8_0 DFlash2" --out models/SenseNova-Loop-9B-Q8_0-DFlash2.basalt
+bin/basalt serve models/SenseNova-Loop-9B-Q8_0-DFlash2.basalt
 ```
 
 `-DBASALT_MODELS=sensenova_loop` compiles the `qwen35` adapter it runs on, without registering `qwen35` packs (add
@@ -35,7 +37,6 @@ the measurements: [docs/models/sensenova-loop.md](docs/models/sensenova-loop.md)
 ## Limits
 
 - One GPU: the loop runs some layers twice, so Basalt's two-card modes are refused.
-- MTP drafting only; `--drafter` is refused by the converter until DFlash 2 is ported.
 - Images and video use the 27B's vision path and are not checked against the reference.
 
 ## What the fork changes in Basalt
@@ -50,6 +51,10 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   plan), and keys read under the pack's own architecture name.
 - The GDN window kernel at width 4096 (32 value heads); the tokenizer's `qwen2` split, in the engine and in
   `tools/tokenizer.py`.
+- `src/dense` and the qwen35 adapter's drafter loader: a block drafter may read the target's final normed rows as a
+  last feature and give each layer its own window (a full-attention layer's is the context's length); its keys are read
+  under the pack's own architecture name. The converter's `Drafter` counts target layers as layer visits. A pack that
+  sets neither keeps the old paths (not yet measured on a 27B pack).
 - `src/dense/session.cpp`: with MTP drafting, a prompt of one token no longer writes the drafter's KV one cell before
   the cache (a Basalt bug; this model always drafts with MTP, so it meets it on any one-token completion).
 - The converter: `--head q8`, F32 tensors kept as F32, and shards found through `model.safetensors.index.json`.

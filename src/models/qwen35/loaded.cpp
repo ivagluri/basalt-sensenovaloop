@@ -6,6 +6,8 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
 
+#include <limits>
+
 namespace basalt::models::qwen35 {
 
 // --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp)
@@ -13,10 +15,13 @@ program::VramReserve vram_reserve(const model::LoadRequest& req) {
     return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kQwen35Reserve.mib, 0);
 }
 
-// the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
+// the pack's DFlash 2 block drafter's shape (<arch>.dflash.* metadata): its target layers (layer visits), optionally the
+// target's final normed rows as a last feature (feature.final_norm) and layers that attend the whole context
+// (full_attention_layers, their window the context's length: clamp_windows)
 bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
-    const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
-    const auto f = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (float) v->num() : 0.0f; };
+    const std::string A = arch_of(gg) + ".dflash.";
+    const auto u = [&](const char* k) { const MetaValue* v = gg.get(A + k); return v ? (int) v->u : 0; };
+    const auto f = [&](const char* k) { const MetaValue* v = gg.get(A + k); return v ? (float) v->num() : 0.0f; };
     d.block = u("block_size");
     d.mask_id = u("mask_token_id");
     d.conv_group = u("conv_group");
@@ -29,8 +34,9 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
     d.theta = f("rope.freq_base");
     d.eps = f("attention.layer_norm_rms_epsilon");
     const int n_blocks = u("block_count");
+    d.final_norm = u("feature.final_norm") != 0;
     d.target_layers.clear();
-    if (const MetaValue* t = gg.get("qwen35.dflash.target_layers"))
+    if (const MetaValue* t = gg.get(A + "target_layers"))
         for (const MetaValue& x : t->items) d.target_layers.push_back((int) x.u);
     bool targets_ok = !d.target_layers.empty();
     for (int tl : d.target_layers) targets_ok = targets_ok && tl >= 0 && tl < n_layers;
@@ -45,8 +51,23 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
     }
     d.layers.clear();
     for (int l = 0; l < n_blocks; ++l) d.layers.emplace_back();
+    if (const MetaValue* t = gg.get(A + "full_attention_layers"))
+        for (const MetaValue& x : t->items) {
+            if (x.u >= (uint64_t) n_blocks) {
+                err = "qwen35: the pack's block drafter names a full-attention layer it does not have";
+                return false;
+            }
+            d.layers[(size_t) x.u].window = std::numeric_limits<int>::max();
+        }
     d.present = true;
     return true;
+}
+
+// The drafter's windows for a context of `max_context`: none wider than the context (a full-attention layer's is the context).
+void clamp_windows(dense::BlockDrafter& d, int64_t max_context) {
+    d.window = (int) std::min<int64_t>(d.window, max_context);
+    for (dense::BlockDrafter::Layer& L : d.layers)
+        if (L.window > 0) L.window = (int) std::min<int64_t>(L.window, max_context);
 }
 
 
@@ -215,13 +236,12 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
     moe_ = is_moe(gg);
-    // a looped model or one with hyper-connections: one card, and the pack's MTP layer as its drafter
+    // a looped model or one with hyper-connections: one card (some layers run more than once)
     const bool looped = !g.physical.empty() || g.hc_streams;
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-                                   req.diag_mtp_drafter || looped);
-    if (looped && (req.gpus.cards.size() > 1 || o.drafter == dense::Drafter::Block)) {
-        err = desc_.arch + ": one card and the pack's MTP drafter only (it runs some layers more than once); "
-              "--spec 0 drafts nothing";
+                                   req.diag_mtp_drafter);
+    if (looped && req.gpus.cards.size() > 1) {
+        err = desc_.arch + ": one card only (it runs some layers more than once)";
         return false;
     }
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
@@ -242,7 +262,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
-    if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
+    if (want_block) clamp_windows(bd_meta, req.max_context);
     dense::Weights w;
     const int H = g.n_embd;
     // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
@@ -349,7 +369,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         dev_bytes_ = before;
     }
     if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
-    if (want_block) w.dflash.window = (int) std::min<int64_t>(w.dflash.window, req.max_context);
+    if (want_block) clamp_windows(w.dflash, req.max_context);
     if (want_mtp) {   // the pack's drafter layer, for --spec
         dense::Mtp& d = w.mtp;
         dense::Layer& L = d.layer;
@@ -653,12 +673,15 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
     return true;
 }
 
-// the pack's DFlash 2 block drafter (dflash.* tensors, qwen35.dflash.* metadata)
+// the pack's DFlash 2 block drafter (dflash.* tensors, <arch>.dflash.* metadata)
 bool Loaded::block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
     if (!block_meta(gg, d, H, n_layers, err)) return false;
+    std::vector<int> windows;
+    for (const dense::BlockDrafter::Layer& L : d.layers) windows.push_back(L.window);
     d.layers.clear();
     d.present = false;
-    const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
+    const std::string A = arch_of(gg) + ".dflash.";
+    const auto u = [&](const char* k) { const MetaValue* v = gg.get(A + k); return v ? (int) v->u : 0; };
     const int layers = u("block_count"), ff = u("feed_forward_length");
     if (ff <= 0) {
         err = "qwen35: the pack's block drafter has an invalid feed_forward_length";
@@ -666,7 +689,7 @@ bool Loaded::block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, in
     }
     const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim;
     const int conv = d.conv_group > 0 ? 2 * 2 * (H / d.conv_group) : 0;
-    for (size_t j = 0; j < d.target_layers.size(); ++j) {
+    for (size_t j = 0; j < d.target_layers.size() + (d.final_norm ? 1 : 0); ++j) {   // per feature
         d.fc.emplace_back();
         if (!linear(gg, "dflash.fc." + std::to_string(j), H, H, d.fc.back(), err)) return false;
     }
@@ -676,6 +699,7 @@ bool Loaded::block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, in
     for (int l = 0; l < layers; ++l) {
         const std::string p = "dflash.blk." + std::to_string(l) + ".";
         dense::BlockDrafter::Layer L;
+        L.window = windows[(size_t) l];
         L.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
         L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
         L.q_norm = floats(gg, p + "attn_q_norm.weight", d.head_dim, err);

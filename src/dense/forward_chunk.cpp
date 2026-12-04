@@ -34,7 +34,8 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
     // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
     // is not run.
-    const bool last_read = read_last || st.mtp_kc != nullptr ||
+    const bool final_tap = taps && taps->final_norm && l1 == g.n_layers;   // the drafter's last feature: the final normed rows
+    const bool last_read = read_last || st.mtp_kc != nullptr || final_tap ||
                            (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
                                         taps->target_layers.end());
     // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile
@@ -75,6 +76,15 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }
+    if (final_tap) {
+        ChunkScratch& b = m.cs;
+        const int H = g.n_embd;
+        const Linear& fc = taps->fc[taps->target_layers.size()];
+        kernels::rms_norm_rows(residual(b), w.out_norm, b.xn, T, H, g.eps, s);
+        chunk_act(m, b.xn, fc.type, H, T, s);
+        gemm(m, fc, b.tmp, T, s);
+        kernels::add_scaled(b.dacc, b.tmp, nullptr, (int64_t) T * H, s);
+    }
 }
 
 void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j) {
@@ -104,7 +114,7 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
         gemm(m, D.k, b.k, n, s);
         gemm(m, D.v, b.v, n, s);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, D.k_norm, bd.eps, rope, b.pos, n, 0, bd.n_kv, nullptr,
-                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
+                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dcap[l]);
     }
 }
 
@@ -200,7 +210,7 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
             const BlockDrafter::Layer& D = bd.layers[l];
             prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
             kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
-                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap, b.pos0);
+                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dcap[l], b.pos0);
         }
     };
     cudaGraphExec_t& ge = st.bctx_wg[n];
