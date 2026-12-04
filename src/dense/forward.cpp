@@ -796,6 +796,16 @@ void win_tap(Model& m, size_t j, const uint16_t* rows16, float* dacc, int T, cud
     if (j > 0) kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
 }
 
+// Whether the block drafter reads the target's final normed rows (BlockDrafter::final_norm), which the head's input then keeps.
+bool final_tap(const Model& m) { return m.o.drafter == Drafter::Block && m.bd_dec.final_norm; }
+
+// That last feature: the final normed rows `xn` through the projection's last block, added into `dacc`.
+void win_tap_final(Model& m, const float* xn, float* dacc, int T, cudaStream_t s) {
+    const Linear& fc = m.bd_dec.fc[m.bd_dec.target_layers.size()];
+    prod(m, fc, wact(m, xn, fc.type, fc.cols, T, s), m.ws.tmp, T, s);
+    kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
+}
+
 // A window's layers [m.lb, m.le) of `rows` rows in m.ws.x, the drafter's features of its target layers into `dacc`; on a layer
 // split, each card takes the residual from the card before it and hands its own to the next (SplitHand).  A middle card
 // waits for the card after it and splices that card's rows into the hand the card before it is waiting on.  `layer` runs
@@ -867,8 +877,9 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         }, [&] { win_ffn(m, L, T, s); });
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
-    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
+    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type) || final_tap(m);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
+    if (final_tap(m)) win_tap_final(m, b.xn, st.dacc, T, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
 }
 
@@ -1072,9 +1083,10 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             }, [&] { win_ffn(m, L, rows, s); });
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
-        bool need_xn = !on_wg(w.head.type);
+        bool need_xn = !on_wg(w.head.type) || final_tap(m);
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
         prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        if (final_tap(m)) win_tap_final(m, b.xn, b.dacc, rows, s);
     }
     int row = 0;
     for (int k = 0; k < S; row += segs[k++].T) {
@@ -1179,7 +1191,8 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
     // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
     // is not run.
-    const bool last_read = read_last || st.mtp_kc != nullptr ||
+    const bool final_tap = taps && taps->final_norm && l1 == g.n_layers;   // the drafter's last feature: the final normed rows
+    const bool last_read = read_last || st.mtp_kc != nullptr || final_tap ||
                            (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
                                         taps->target_layers.end());
     // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile
@@ -1220,6 +1233,15 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }
+    if (final_tap) {
+        ChunkScratch& b = m.cs;
+        const int H = g.n_embd;
+        const Linear& fc = taps->fc[taps->target_layers.size()];
+        kernels::rms_norm_rows(residual(b), w.out_norm, b.xn, T, H, g.eps, s);
+        chunk_act(m, b.xn, fc.type, H, T, s);
+        gemm(m, fc, b.tmp, T, s);
+        kernels::add_scaled(b.dacc, b.tmp, nullptr, (int64_t) T * H, s);
+    }
 }
 
 void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j) {
@@ -1249,7 +1271,7 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
         gemm(m, D.k, b.k, n, s);
         gemm(m, D.v, b.v, n, s);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, D.k_norm, bd.eps, rope, b.pos, n, 0, bd.n_kv, nullptr,
-                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
+                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dcap[l]);
     }
 }
 
@@ -1345,7 +1367,7 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
             const BlockDrafter::Layer& D = bd.layers[l];
             prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
             kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
-                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap, b.pos0);
+                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dcap[l], b.pos0);
         }
     };
     cudaGraphExec_t& ge = st.bctx_wg[n];
@@ -1420,7 +1442,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     cudaMemcpyAsync(b.tok, tok, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.bpos, p3, (size_t) R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const bool use_tree0 = S == 1 && bd.sel_u_scale != nullptr && sts[0]->dtree != nullptr && sts[0]->dgreedy;
-    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
+    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.narrowest_window() >= m.o.max_context && sts[0]->dctx_from == 0 &&
                              widths[0] == bd.block && sts[0]->dtemp == 0.0f;
     if (can_capture) {
         const int32_t first[2] = {(int32_t) pos[0], 0};
@@ -1456,17 +1478,17 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             const int B = widths[k];
             kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * KV, b.bv + q0 * KV, D.q_norm, D.k_norm, bd.eps, rope,
                                      b.bpos + q0 * 3, B, bd.n_head, bd.n_kv, b.bqo + q0 * AQ, st.dk[l], st.dv[l], pos[k], s,
-                                     bd.head_dim, false, st.dctx_cap, captured ? b.pos0 : nullptr);
+                                     bd.head_dim, false, st.dcap[l], captured ? b.pos0 : nullptr);
             gs[k].k_cache = st.dk[l];
             gs[k].v_cache = st.dv[l];
             gs[k].pos0 = pos[k];
             gs[k].T = B;
             gs[k].hi = pos[k] + B;
-            gs[k].window = bd.window;
-            gs[k].cap = st.dctx_cap;
+            gs[k].window = bd.layer_window(l);
+            gs[k].cap = st.dcap[l];
             gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
             gs[k].pos_dev = captured ? b.pos0 : nullptr;
-            cells = std::max<int64_t>(cells, st.dctx_cap);
+            cells = std::max<int64_t>(cells, st.dcap[l]);
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         kernels::gqa_window_attn_segs(b.bqo, bd.n_head, bd.n_kv, bd.head_dim, gs, S, b.battn, cells, b.bao, s, true);

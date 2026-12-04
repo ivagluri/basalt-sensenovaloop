@@ -414,11 +414,21 @@ uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter,
     return max_context <= 2 * (int64_t) kChunk ? 0 : stage_main_bytes(g, drafter);
 }
 
+namespace {
+// What a prompt stage or a layer split does not carry: a looped model or one with hyper-connections (some layers run more
+// than once), or a block drafter that reads the final normed rows or has a layer of its own window.
+bool one_card_only(const Model& m, std::string& err) {
+    const char* why = !m.g.physical.empty() || m.g.hc_streams ? "a looped model or one with hyper-connections runs on one card"
+                      : m.o.drafter == Drafter::Block && m.w.dflash.one_card()
+                          ? "a block drafter that reads the final normed rows or has a layer of its own window runs on one card"
+                          : nullptr;
+    if (why) err = why;
+    return why != nullptr;
+}
+}  // namespace
+
 bool plan_prompt_split(Model& m, int dev, int l_min, const Weights& w, std::string& err) {
-    if (!m.g.physical.empty() || m.g.hc_streams) {
-        err = "a looped model or one with hyper-connections runs on one card";
-        return false;
-    }
+    if (one_card_only(m, err)) return false;
     if (m.o.max_context <= 2 * (int64_t) kChunk) {
         basalt::log::info("basalt dense", "prompt split: off (a context of %lld holds no prompt over %d tokens)", (long long) m.o.max_context,
                           2 * kChunk);
@@ -661,10 +671,7 @@ void PeerStateDeleter::operator()(SessionState* s) const {
 }
 
 bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err, int layer_end) {
-    if (!m.g.physical.empty() || m.g.hc_streams) {
-        err = "a looped model or one with hyper-connections runs on one card";
-        return false;
-    }
+    if (one_card_only(m, err)) return false;
     const Geometry& g = m.g;
     const size_t H = (size_t) g.n_embd, slot = (size_t) kBatch * H * 2;
     int main_dev = 0;
@@ -718,10 +725,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
 }
 
 bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weights* ws, int n_cards, std::string& err) {
-    if (!m.g.physical.empty() || m.g.hc_streams) {
-        err = "a looped model or one with hyper-connections runs on one card";
-        return false;
-    }
+    if (one_card_only(m, err)) return false;
     Model* cur = &m;
     int parent = devs[0];
     for (int c = 1; c < n_cards; ++c) {

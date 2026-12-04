@@ -78,13 +78,14 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
                      projections keep their codes and scales, FP8 ones their E4M3 codes, NVFP4 GDN a / b become BF16 of
                      their values, a BF16 head becomes FP8 E4M3 rows, the drafter's BF16 projections Q8_0, the vision
                      tower an mmproj GGUF; tokenizer and metadata from the checkpoint's files. Everything comes from DIR.
-  --drafter DIR      z-lab's DFlash 2 block drafter for the model (z-lab/Qwen3.8-27B-DFlash2), added as dflash.* tensors;
+  --drafter DIR      a DFlash 2 block drafter for the model (z-lab/Qwen3.8-27B-DFlash2, sensenova/SenseNova-Loop-9B-DFlash2),
+                     added as dflash.* tensors;
                      with a gemma4 checkpoint, Google's assistant drafter (google/gemma-4-*-it-assistant) as assistant.*
   --head fp8|nvfp4|q8  a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default), rounded once
                      to NVFP4 (UE4M3 scale of least squared error per 16 values) or to Q8_0; a head already NVFP4 is kept
   A SenseNova Loop checkpoint (model_type sensenova_loop; tools/convert/checkpoint_sensenova_loop.py) converts the same
   way as a sensenova_loop pack, a BF16 one's projections Q8_0: its loop, its hyper-connection routers (FP32) and its YaRN
-  rope as the checkpoint gives them; its pack drafts with the MTP layer (no --drafter yet).
+  rope as the checkpoint gives them; its pack drafts with the MTP layer, or with --drafter the DFlash 2 drafter.
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
 

@@ -294,9 +294,11 @@ struct SessionState {
     int32_t* win_tok = nullptr;                  // the last window's tokens (device)
     int64_t tail_cell = -1;
     int32_t tail_pos3[3] = {};                   // 3D M-RoPE coordinates of tail_cell
-    // the block drafter: its context K/V per layer (cyclic, dctx_cap cells), the last window's projected features,
-    // its picks and their confidence, and the proposal each pick came from ([kWindow][top_k] candidates and their q)
+    // the block drafter: its context K/V per layer (cyclic, dcap[l] cells: its window's and a block's; dctx_cap those of
+    // the drafter's own window, what a checkpoint keeps), the last window's projected features, its picks and their
+    // confidence, and the proposal each pick came from ([kWindow][top_k] candidates and their q)
     std::vector<uint16_t*> dk, dv;
+    std::vector<int64_t> dcap;
     int64_t dctx_cap = 0, dctx_from = 0;         // cells; the first position its context holds
     float* dacc = nullptr;
     int32_t* dids = nullptr;

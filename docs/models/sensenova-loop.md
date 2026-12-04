@@ -24,7 +24,11 @@ python3 tools/convert/convert.py --checkpoint SenseNova-Loop-9B --head q8 \
   that differ, more than two streams, or per-token pass counts.
 - The vision tower as for the 27B. About 10.9 GiB; the embedding (1.9 GiB) stays in page-locked RAM.
 
-`--drafter` (the official DFlash 2 drafter) is refused for now: see [Drafting](#drafting).
+`--drafter SenseNova-Loop-9B-DFlash2` adds the official DFlash 2 drafter
+([sensenova/SenseNova-Loop-9B-DFlash2](https://huggingface.co/sensenova/SenseNova-Loop-9B-DFlash2), revision `02eb882d`)
+as `dflash.*` tensors, its projections Q8_0: a 12.0 GiB pack. Its target layers are layer visits (3, 27, 51 and 54 of
+56), its fifth feature the target's final normed rows (`sensenova_loop.dflash.feature.final_norm`), and its last layer
+attends the whole context (`sensenova_loop.dflash.full_attention_layers`).
 
 ## Architecture
 
@@ -60,11 +64,14 @@ the server): `--spec 4` 1.47 s, `--spec 3` 1.53 s, `--spec 2` 1.69 s, `--spec 0`
 decoding's, token for token. `basalt-bench --seed 1 -r 2` with `--spec 3`: conv 82, struct 106, prose 71 tokens/s
 (drafts kept 56%, 88%, 42%), against the fork's earlier build on the same pack 77, 106 and 68.
 
-The official DFlash 2 block drafter
-([sensenova/SenseNova-Loop-9B-DFlash2](https://huggingface.co/sensenova/SenseNova-Loop-9B-DFlash2)) is not ported yet. It
-needs two features Basalt's block drafter does not have: the target's final normed rows as a fifth feature, and a layer
-that attends the whole context. On the fork's build it ran at 164 tokens/s on a short coding prompt and 210 on a
-4,756-token one (RTX 5070 Ti, Q8_0, greedy).
+With the DFlash 2 drafter in the pack, that drafter instead, on by default with `--spec 16` as for the 27B. It runs on
+the dense stack's block drafter with two additions any drafter may use: the final normed rows as a last feature, and a
+window per layer (a full-attention layer's is the context's length). A conversation restored from a checkpoint keeps
+the last 2,304 cells of that layer's context, as of the others, until it grows again. On an RTX 5070 Ti (Q8_0, greedy,
+256 tokens through the server): 1.63 s after a 49-token coding prompt (157 tokens/s) and 1.14 s after a 4,757-token
+one, its prompt read from the cache (225 tokens/s), against about 5.6 s without drafting; the fork's earlier build took
+1.56 s and 1.22 s. Drafted output is
+plain decoding's, token for token, on eight chat prompts with thinking on and off.
 
 ## Measured
 

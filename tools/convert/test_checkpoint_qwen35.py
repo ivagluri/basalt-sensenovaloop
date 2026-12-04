@@ -826,6 +826,50 @@ class Qwen35DrafterTest(unittest.TestCase):
                 self.assertEqual(p.raw(f"dflash.fc.{j}.weight"), S.q8_0(np.ascontiguousarray(fc[:, j * H:(j + 1) * H]).reshape(-1)))
 
 
+class LoopDrafterTest(unittest.TestCase):
+    """A drafter whose target layers are layer visits of a looped model (SenseNova-Loop-9B-DFlash2's config): five
+    features (four target visits, then the target's final normed rows) and its last layer over the whole context."""
+
+    CK = type("Ck", (), {"text": {"hidden_size": H, "vocab_size": VOCAB, "num_hidden_layers": 32}})()
+
+    def drafter(self, edit=None, visits=56):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_drafter(d, targets=(3, 27, 51, 54, 55))   # five fc blocks; the fifth is the final rows'
+            cfg = json.loads((d / "config.json").read_text())
+            cfg["dflash_config"]["target_layer_ids"] = [3, 27, 51, 54]
+            cfg.update(num_target_layers=56, target_feature_sources=[3, 27, 51, 54, "final_postnorm"],
+                       num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+            if edit:
+                edit(cfg)
+            (d / "config.json").write_text(json.dumps(cfg))
+            return Q.Drafter(d, self.CK, visits)
+
+    def test_visits_final_norm_and_full_layer(self):
+        dr = self.drafter()
+        self.assertEqual(sorted(n for n in dr.tensors if n.startswith("dflash.fc.")), [f"dflash.fc.{j}.weight" for j in range(5)])
+        self.assertEqual(dr.slices["dflash.fc.4.weight"], (4 * H, 5 * H))
+        kv = dr.kv("sensenova_loop")
+        self.assertEqual(kv["sensenova_loop.dflash.target_layers"], [3, 27, 51, 54])
+        self.assertIs(kv["sensenova_loop.dflash.feature.final_norm"], True)
+        self.assertEqual(kv["sensenova_loop.dflash.full_attention_layers"], [1])
+
+    def test_refusals(self):
+        def bad_order(c):
+            c["target_feature_sources"] = ["final_postnorm", 3, 27, 51, 54]
+        def other_visits(c):
+            c["num_target_layers"] = 64
+        def causal(c):
+            c["is_causal"] = True
+        def all_full(c):
+            c["layer_types"] = ["full_attention"] * 2
+        for edit in (bad_order, other_visits, causal, all_full):
+            with self.assertRaises(S.ConvertError, msg=edit.__name__):
+                self.drafter(edit)
+        with self.assertRaises(S.ConvertError):   # visit 54 is past a 32-layer model without the loop
+            self.drafter(visits=None)
+
+
 class UBTreeDrafterTest(unittest.TestCase):
     def test_factor_tables_and_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

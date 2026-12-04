@@ -48,11 +48,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // the drafter's state, the logits and the picks on the card that holds layer 0
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
     size_t blockbytes = 0;
-    if (block) {
-        const BlockDrafter& bd = m.w.dflash;
-        blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
-                      (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
-    }
+    if (block) blockbytes = block_session_bytes(g, m.w.dflash);
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     const bool alt = !pooled || m.sessions_made++ == 0;
@@ -176,8 +172,9 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         const BlockDrafter& bd = m.w.dflash;
         st.dctx_cap = bd.window + 256;
         for (size_t l = 0; l < bd.layers.size(); ++l) {
-            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
-            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
+            st.dcap.push_back(bd.ring_cells(l));
+            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
+            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
         }
         st.dacc = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.dids = st.arena.take<int32_t>(kWindow);
@@ -1057,6 +1054,19 @@ public:
     // conversation's.
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
+    // Ring `p` of layer l (K or V): a ring of dctx_cap cells whole; a wider one (a layer of its own, longer window) the
+    // slots of cells [pos - dctx_cap, pos), in one or two parts, so a restore gives that layer the others' context.
+    void ring_regions(uint16_t* p, size_t l, int64_t pos, core::RunningState& s) const {
+        const int64_t cap = st_.dcap[l], n = st_.dctx_cap;
+        if (cap == n) {
+            s.regions.push_back({p, block_ring_bytes()});
+            return;
+        }
+        const size_t row = (size_t) m_.w.dflash.n_kv * m_.w.dflash.head_dim;
+        const int64_t s0 = std::max<int64_t>(pos - n, 0) % cap, first = std::min<int64_t>(n, cap - s0);
+        s.regions.push_back({p + (size_t) s0 * row, (size_t) first * row * sizeof(uint16_t)});
+        if (first < n) s.regions.push_back({p, (size_t) (n - first) * row * sizeof(uint16_t)});
+    }
     size_t running_bytes() const override {
         size_t ng = (size_t) m_.n_gdn;
         for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
@@ -1079,8 +1089,8 @@ public:
         if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
         if (block_)
             for (size_t l = 0; l < st_.dk.size(); ++l) {
-                s.regions.push_back({st_.dk[l], block_ring_bytes()});
-                s.regions.push_back({st_.dv[l], block_ring_bytes()});
+                ring_regions(st_.dk[l], l, pos, s);
+                ring_regions(st_.dv[l], l, pos, s);
             }
         s.stream = st_.stream;
         s.peer_regions.clear();

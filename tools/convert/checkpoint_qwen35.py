@@ -120,6 +120,10 @@ class Plan:
     def make_kv(self, name: str | None) -> dict:
         return model_kv(self.ck, name)
 
+    def layer_visits(self) -> int:
+        """The layers a token runs through, which a block drafter's target layers count (a loop's twice: LoopPlan)."""
+        return int(self.ck.text["num_hidden_layers"])
+
     def write_sections(self, job, w, pool) -> dict:
         """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
         return {}
@@ -675,9 +679,12 @@ DRAFTER_GLOBAL = {
 
 class Drafter:
     """A DFlash 2 block drafter (z-lab's DFlash2DraftModel safetensors) as `dflash.*` tensors: projections Q8_0 from
-    BF16, norms (plain RMS weights, no offset) and the convolutions' base kernels F32, the selector BF16."""
+    BF16, norms (plain RMS weights, no offset) and the convolutions' base kernels F32, the selector BF16.  Its target
+    layers count the model's layer visits (`visits`: a loop's layers once per pass); its features may end in the
+    target's final normed rows (target_feature_sources ending in final_postnorm), and its layers may attend the whole
+    context (full_attention among layer_types)."""
 
-    def __init__(self, d, ck: C.Checkpoint):
+    def __init__(self, d, ck: C.Checkpoint, visits: int | None = None):
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
@@ -695,10 +702,20 @@ class Drafter:
                 raise S.ConvertError(f"{self.dir}: unsupported UBTree candidate count or rank")
         if int(self.config["hidden_size"]) != int(ck.text["hidden_size"]) or int(self.config["vocab_size"]) != int(ck.text["vocab_size"]):
             raise S.ConvertError(f"{self.dir}: the drafter's width or vocabulary differs from the model's")
-        if any(t < 0 or t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
-            raise S.ConvertError(f"{self.dir}: a target layer past the model's layers")
-        if not self.ubtree and (self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}):
-            raise S.ConvertError(f"{self.dir}: only the non-causal sliding-window drafter is converted")
+        visits = visits or int(ck.text["num_hidden_layers"])
+        if any(t < 0 or t >= visits for t in dc["target_layer_ids"]) or int(self.config.get("num_target_layers", visits)) != visits:
+            raise S.ConvertError(f"{self.dir}: the drafter's target layers are not the model's {visits} layer visits")
+        sources = self.config.get("target_feature_sources")
+        targets = [int(x) for x in dc["target_layer_ids"]]
+        if sources is not None and list(sources) not in (targets, targets + ["final_postnorm"]):
+            raise S.ConvertError(f"{self.dir}: target_feature_sources {sources}: the target layers, optionally then final_postnorm")
+        self.final_norm = sources is not None and list(sources)[-1:] == ["final_postnorm"]
+        types = list(self.config.get("layer_types", []))
+        self.full = [i for i, t in enumerate(types) if t == "full_attention"] if not self.ubtree else []
+        if not self.ubtree and (self.config.get("is_causal") is not False or "sliding_attention" not in types or
+                                not set(types) <= {"sliding_attention", "full_attention"}):
+            raise S.ConvertError(f"{self.dir}: only the non-causal drafter of sliding-window (and full-attention) layers is converted")
+        n_features = len(targets) + self.final_norm
         if self.ubtree and set(self.config.get("layer_types", [])) != {"full_attention"}:
             raise S.ConvertError(f"{self.dir}: UBTree requires full-attention draft layers")
         self.files, self.t = sorted(self.dir.glob("*.safetensors")), {}
@@ -715,10 +732,10 @@ class Drafter:
             if self.ubtree and (re.fullmatch(r"ubtree_selector\.tied_token_factorizer\.(predecessor|successor)_mlp\.(input|output)_projection\.weight", k)
                                 or re.fullmatch(r"ubtree_selector\.depth_conditioner\.(unary|correction)_log_scale", k)):
                 continue
-            if k == "fc.weight":   # one [H][H] block per target layer, so the features project as each layer ends
-                if shape != [H, H * len(dc["target_layer_ids"])]:
+            if k == "fc.weight":   # one [H][H] block per feature, so the features project as each layer ends
+                if shape != [H, H * n_features]:
                     raise S.ConvertError(f"{self.dir}: fc.weight is {shape}")
-                for j in range(len(dc["target_layer_ids"])):
+                for j in range(n_features):
                     name = f"dflash.fc.{j}.weight"
                     self.tensors[name] = Tensor(name, "Q8", k, "id", [H, H])
                     self.slices[name] = (j * H, shape[1])
@@ -772,11 +789,13 @@ class Drafter:
                 raise S.ConvertError(f"{self.dir}: invalid UBTree depth scale shape")
             self.generated[f"dflash.selector.{dst}_scale"] = ("F32", [len(x)], np.exp(x).astype("<f4").tobytes())
 
-    def kv(self) -> dict:
+    def kv(self, arch: str = ARCH) -> dict:
         c, dc = self.config, self.config["dflash_config"]
-        A = ARCH + ".dflash."
+        A = arch + ".dflash."
         return {A + "block_count": int(c["num_hidden_layers"]), A + "block_size": int(dc["block_size"]),
                 A + "mask_token_id": int(dc["mask_token_id"]), A + "target_layers": [int(x) for x in dc["target_layer_ids"]],
+                **({A + "feature.final_norm": True} if self.final_norm else {}),
+                **({A + "full_attention_layers": self.full} if self.full else {}),
                 A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
                 A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"]),
                 A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
@@ -835,9 +854,9 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
         name = a.name or base.split("/")[-1] + " NVFP4"
         kv = plan.make_kv(name)
-        drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
+        drafter = Drafter(a.drafter, ck, plan.layer_visits()) if getattr(a, "drafter", None) else None
         if drafter:
-            kv.update(drafter.kv())
+            kv.update(drafter.kv(plan.ARCH))
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)

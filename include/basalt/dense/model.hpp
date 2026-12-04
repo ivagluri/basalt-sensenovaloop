@@ -15,6 +15,7 @@
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/model/adapter.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -84,17 +85,39 @@ struct BlockDrafter {
         const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
         const float *base_a = nullptr, *base_f = nullptr;   // the two convolutions' base kernels [2][2][n_embd]
         Linear q, k, v, o, gate, up, down, conv_a, conv_f;
+        int window = 0;                      ///< its own sliding window (0: the drafter's); the context's length attends it all
     };
     bool present = false;
     int block = 0, mask_id = 0, conv_group = 0, rank = 0, top_k = 0, window = 0;
     int n_head = 0, n_kv = 0, head_dim = 0;
     float theta = 0.0f, eps = 1e-6f;
-    std::vector<int> target_layers;          ///< the target layers whose outputs it reads, in order
-    std::vector<Linear> fc;                  ///< per target layer, its block of the feature projection
+    std::vector<int> target_layers;          ///< the target layers (layer visits) whose outputs it reads, in order
+    bool final_norm = false;                 ///< then, as a last feature, the target's final normed rows (the head's input)
+    std::vector<Linear> fc;                  ///< per feature, its block of the feature projection
     const float *hidden_norm = nullptr, *norm = nullptr;
     std::vector<Layer> layers;
     const uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;   // bf16 [rank][n_embd], [vocab][rank] x 2
     const float *sel_u_scale = nullptr, *sel_c_scale = nullptr;          // optional fp32 [block - 1] depth scales (UBTree)
+
+    int layer_window(size_t l) const { return layers[l].window > 0 ? layers[l].window : window; }
+    /// Cells layer l's context ring holds: its window's and a block's.
+    int64_t ring_cells(size_t l) const { return (int64_t) layer_window(l) + 256; }
+    int64_t widest_ring() const {
+        int64_t w = (int64_t) window + 256;
+        for (size_t l = 0; l < layers.size(); ++l) w = std::max(w, ring_cells(l));
+        return w;
+    }
+    int narrowest_window() const {
+        int w = window;
+        for (size_t l = 0; l < layers.size(); ++l) w = std::min(w, layer_window(l));
+        return w;
+    }
+    /// What a layer split's or prompt stage's cards do not carry: the final rows as a feature, or a layer of its own window.
+    bool one_card() const {
+        bool own = false;
+        for (const Layer& L : layers) own = own || L.window > 0;
+        return final_norm || own;
+    }
 };
 
 struct Geometry {
