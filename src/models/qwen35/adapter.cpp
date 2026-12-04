@@ -6,16 +6,18 @@ namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(bool moe) : moe_(moe) {}
-    const char* arch() const override { return moe_ ? "qwen35moe" : "qwen35"; }
-    std::string validate(const GgufFile& g) const override { return validate_meta(g); }
+    explicit Adapter(bool moe, const Variant* v = nullptr) : moe_(moe), variant_(v) {}
+    const char* arch() const override { return variant_ ? variant_->arch : moe_ ? "qwen35moe" : "qwen35"; }
+    std::string validate(const GgufFile& g) const override { return variant_ ? variant_->validate(g) : validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Loaded>(); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Loaded>(variant_); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { qwen35::plan_memory(ask, out); }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
-    PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
+    PreTokenizer pretokenizer() const override {
+        return variant_ ? variant_->pretok : PreTokenizer{"qwen35", program::tokenizer::pretok_qwen35};
+    }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
@@ -31,7 +33,8 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override { return variant_ && variant_->one_card ? program::GpuModes{0, 0, 0} : program::GpuModes{2, 8, 0}; }
 
 
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
@@ -78,7 +81,7 @@ public:
 private:
     static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    int default_spec() const { return moe_ ? 8 : 16; }
+    int default_spec() const { return variant_ ? variant_->mtp_spec : moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {
         core::ModelFile file;
         std::string err;
@@ -87,12 +90,14 @@ private:
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
     bool moe_;
+    const Variant* variant_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
 std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
+std::unique_ptr<model::ModelAdapter> make_variant_adapter(const Variant* v) { return std::make_unique<Adapter>(false, v); }
 
 }  // namespace basalt::models::qwen35
 
