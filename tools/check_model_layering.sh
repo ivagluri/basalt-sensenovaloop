@@ -23,10 +23,15 @@ if [[ -n "${hits}" ]]; then
   status=1
 fi
 
-# 2. a model includes only itself (plus shared code)
+# 2. a model includes only itself (plus shared code); a variant, registered through another model's adapter, also
+#    includes that model (keep in step with VARIANTS in check_model_layering.py)
 for dir in src/models/*/; do
   name=$(basename "${dir}")
-  hits=$(grep -rnE '#[[:space:]]*include[[:space:]]*"models/' "${dir}" | grep -vE "\"models/${name}/" || true)
+  case "${name}" in
+    sensenova_loop) own="(${name}|qwen35)" ;;
+    *) own="${name}" ;;
+  esac
+  hits=$(grep -rnE '#[[:space:]]*include[[:space:]]*"models/' "${dir}" | grep -vE "\"models/${own}/" || true)
   if [[ -n "${hits}" ]]; then
     echo "model layering: model ${name} includes another model:" >&2
     echo "${hits}" >&2
