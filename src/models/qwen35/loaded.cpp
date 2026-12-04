@@ -82,7 +82,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
-    o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
+    o.arch = arch_of(gg);
     return o;
 }
 
@@ -181,7 +181,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     const std::string& path = req.paths.front();
     const GgufFile gg(path);
     desc_ = describe_meta(gg);
-    dense::Geometry g = geometry(gg, err);
+    dense::Geometry g = variant_ ? variant_->geometry(gg, err) : geometry(gg, err);
     if (!err.empty()) return false;
     if (req.spec > 16 && g.n_embd != 5120) {
         err = "qwen35: verification windows past 16 rows require embedding width 5120";
@@ -190,7 +190,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
     g.rope.scaling.freq_base = g.rope.theta;
     g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-    if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
+    if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, arch_of(gg)), req.max_context, "basalt qwen35", g.rope.scaling,
                                      err)) {
         err = "qwen35: " + err;
         return false;
@@ -209,8 +209,15 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
     moe_ = is_moe(gg);
+    // a looped model or one with hyper-connections: one card, and the pack's MTP layer as its drafter
+    const bool looped = !g.physical.empty() || g.hc_streams;
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-                                   req.diag_mtp_drafter);
+                                   req.diag_mtp_drafter || looped);
+    if (looped && (req.gpus.cards.size() > 1 || o.drafter == dense::Drafter::Block)) {
+        err = desc_.arch + ": one card and the pack's MTP drafter only (it runs some layers more than once); "
+              "--spec 0 drafts nothing";
+        return false;
+    }
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
@@ -288,9 +295,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // a layer split's later layers go to the card that holds them (their own weights there; the other cards' entries empty)
     dense::Weights peer_w;
     std::vector<dense::Weights> chain_w(many ? bounds_.size() - 1 : 0);
-    for (int il = 0; il < g.n_layers; ++il) {
+    for (int il = 0; il < g.stored_layers(); ++il) {   // the stored layers (a looped model's visits run them again)
         dense::Layer L, P;
-        L.kind = P.kind = g.kinds[(size_t) il];
+        L.kind = P.kind = g.stored_kind(il);
         int owner = 0;
         if (many && il >= bounds_[1]) {
             int c = 1;
@@ -549,7 +556,7 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
     const int C = g.conv_channels(), VD = g.value_width(), HV = g.gdn_v_heads, AQ = g.n_head * g.head_dim;
     const int KV = g.n_kv * g.head_dim;
     const std::string p = "blk." + std::to_string(il) + ".";
-    L.kind = g.kinds[(size_t) il];
+    L.kind = g.stored_kind(il);
     L.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
     L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
     if (!L.attn_norm || !L.ffn_norm) return false;
@@ -570,6 +577,16 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         L.q_norm = floats(gg, p + "attn_q_norm.weight", g.head_dim, err);
         L.k_norm = floats(gg, p + "attn_k_norm.weight", g.head_dim, err);
         if (!L.q_norm || !L.k_norm) return false;
+    }
+    if (g.hc_streams && il >= g.hc_begin && il < g.hc_end) {   // hyper-connections: per sublayer a router [8][2 H] and its bias
+        const int64_t n = (int64_t) kernels::kHc2Coef * 2 * H;
+        L.hc.attn_w = floats(gg, p + "hc_attn_fn.weight", n, err);
+        L.hc.attn_b = floats(gg, p + "hc_attn_fn.bias", kernels::kHc2Coef, err);
+        L.hc.ffn_w = floats(gg, p + "hc_ffn_fn.weight", n, err);
+        L.hc.ffn_b = floats(gg, p + "hc_ffn_fn.bias", kernels::kHc2Coef, err);
+        if (!L.hc.attn_w || !L.hc.attn_b || !L.hc.ffn_w || !L.hc.ffn_b) return false;
+        L.hc.enter = il == g.hc_begin;
+        L.hc.leave = il == g.hc_end - 1;
     }
     if (moe_) return moe_ffn(gg, g, p, il, L, err);
     if (!linear(gg, p + "ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up", g.n_ff, H, L.up, err) ||

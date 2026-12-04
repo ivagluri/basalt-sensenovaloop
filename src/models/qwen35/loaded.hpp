@@ -9,6 +9,7 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
@@ -38,6 +39,7 @@ namespace basalt::models::qwen35 {
 
 class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
 public:
+    explicit Loaded(const Variant* v) : variant_(v) {}
     // loaded.cpp
     ~Loaded() override;
 
@@ -93,6 +95,7 @@ private:
     void* embd_dev_ = nullptr;
     int embd_dev_id_ = -1;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    const Variant* variant_ = nullptr;   // a model on these layers that registers through this adapter (adapter.hpp)
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass

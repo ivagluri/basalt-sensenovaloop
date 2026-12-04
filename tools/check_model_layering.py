@@ -7,7 +7,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "inkling2", "ernie55", "glm5next")
-NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+VARIANTS = {"sensenova_loop": "qwen35"}   # a model registered through another's adapter: its library may link that one's
+NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|sensenova|SenseNova|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 
@@ -33,6 +34,9 @@ text = "\n".join(f.read_text(encoding="utf-8") for f in dict.fromkeys(files))
 
 def owner(target):
     """The model a target belongs to; None when it is shared."""
+    for v, base in VARIANTS.items():
+        if target.startswith(("model_" + v, v)):
+            return base
     for m in MODELS:
         if target.startswith(("model_" + m, m)):
             return m
