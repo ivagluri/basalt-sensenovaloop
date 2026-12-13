@@ -165,10 +165,10 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
 
 namespace basalt::kernels {
 
-void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
-    const int64_t n = T * n_head * HD;
+void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream, int hd) {
+    const int64_t n = T * n_head * hd;
     if (n <= 0) return;
-    attn_gate_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
+    attn_gate_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head, hd);
     check("attn_gate");
 }
 

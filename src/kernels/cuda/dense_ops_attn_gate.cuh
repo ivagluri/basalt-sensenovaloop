@@ -17,11 +17,11 @@ namespace basalt::kernels {
 namespace {
 
 __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
-                                 int64_t n, int n_head) {
+                                 int64_t n, int n_head, int hd) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t th = i / HD, d = i % HD;
-    const float g = q_full[th * 2 * HD + HD + d];
+    const int64_t th = i / hd, d = i % hd;
+    const float g = q_full[th * 2 * hd + hd + d];
     out[i] = attn[i] / (1.0f + expf(-g));
 }
 
