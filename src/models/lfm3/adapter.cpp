@@ -23,6 +23,7 @@ const qwen35::Variant kVariant = [] {
     v.pretok = {"lfm2", program::tokenizer::pretok_glm4, true};
     v.mtp_spec = 0;
     v.one_card = true;
+    v.projector = "lfm3_vl";
     v.validate = validate_meta;
     v.geometry = pack_geometry;
     return v;

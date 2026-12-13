@@ -59,6 +59,7 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.context_length = (int64_t) key_u(g, "context_length");
     if (const MetaValue* e = key(g, "attention.layer_norm_rms_epsilon")) o.eps = (float) e->num();
     o.conv_taps = (int) key_u(g, "shortconv.l_cache");
+    o.grid_positions = false;   // an image's rows are text positions (no M-RoPE)
     o.rope.rot = o.rope_window.rot = (int) key_u(g, "rope.dimension_count");
     o.rope.theta = (float) key(g, "rope.freq_base")->num();
     o.rope_window.theta = (float) key(g, "rope.freq_base_swa")->num();
