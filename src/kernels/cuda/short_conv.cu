@@ -52,6 +52,48 @@ __global__ void short_conv_kernel(const float* bcx, int64_t T, int H, const floa
     short_conv_stage<TAPS>((int) blockIdx.x, bcx, T, H, w, hist, out, pend);
 }
 
+// A long run of rows (a prompt chunk), every row at once: thread (t, c) sums its row's taps in short_conv_stage's order
+// (the newest input first, then the window oldest first), so its value is that kernel's bit for bit; the history moves
+// after, by short_conv_tail_kernel.
+template <int TAPS>
+__global__ void short_conv_rows_kernel(const float* __restrict__ bcx, int64_t T, int H, const float* __restrict__ w,
+                                       const float* __restrict__ hist, float* __restrict__ out, float* __restrict__ pend) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * H) return;
+    const int64_t t = i / H;
+    const int c = (int) (i % H);
+    const auto u = [&](int64_t r) {   // row r's input, the history's before row 0
+        if (r < 0) return hist[(size_t) c * (TAPS - 1) + (size_t) (TAPS - 1 + r)];
+        const float* x = bcx + (size_t) r * 3 * H;
+        return x[c] * x[2 * H + c];
+    };
+    const float ut = u(t);
+    float y = w[(size_t) c * TAPS + TAPS - 1] * ut;
+#pragma unroll
+    for (int k = 0; k < TAPS - 1; ++k) y += w[(size_t) c * TAPS + k] * u(t - (TAPS - 1) + k);
+    out[(size_t) t * H + c] = bcx[(size_t) t * 3 * H + H + c] * y;
+    if (pend) pend[(size_t) t * H + c] = ut;
+}
+
+// channel c's history after T rows (short_conv_rows_kernel read the old one first)
+template <int TAPS>
+__global__ void short_conv_tail_kernel(const float* __restrict__ bcx, int64_t T, int H, float* __restrict__ hist) {
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= H) return;
+    float win[TAPS - 1];
+#pragma unroll
+    for (int j = 0; j < TAPS - 1; ++j) {
+        const int64_t r = T - (TAPS - 1) + j;
+        if (r < 0) win[j] = hist[(size_t) c * (TAPS - 1) + (size_t) (TAPS - 1 + r)];
+        else {
+            const float* x = bcx + (size_t) r * 3 * H;
+            win[j] = x[c] * x[2 * H + c];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TAPS - 1; ++j) hist[(size_t) c * (TAPS - 1) + j] = win[j];
+}
+
 // layer blockIdx.y, channel c: the history after its first n pending inputs
 template <int TAPS>
 __global__ void short_conv_commit_kernel(float* hist, const float* pend, int n, int H, size_t hist_stride, size_t pend_stride) {
@@ -104,6 +146,24 @@ void short_conv(const float* bcx, int64_t T, int H, int taps, const float* w, fl
     if (T <= 0) return;
     const dim3 grid((unsigned) ((H + 127) / 128));
     const cudaStream_t s = (cudaStream_t) stream;
+    if (T > kShortConvRowsFrom) {   // a prompt chunk: every row at once, then the history
+        const unsigned blocks = (unsigned) ((T * H + 255) / 256);
+        const auto run = [&](auto rows_k, auto tail_k) {
+            rows_k<<<blocks, 256, 0, s>>>(bcx, T, H, w, hist, out, pend);
+            if (!pend) tail_k<<<grid, 128, 0, s>>>(bcx, T, H, hist);
+        };
+        switch (taps) {
+            case 3: run(short_conv_rows_kernel<3>, short_conv_tail_kernel<3>); break;
+            case 4: run(short_conv_rows_kernel<4>, short_conv_tail_kernel<4>); break;
+            case 7: run(short_conv_rows_kernel<7>, short_conv_tail_kernel<7>); break;
+            case 8: run(short_conv_rows_kernel<8>, short_conv_tail_kernel<8>); break;
+            default:
+                basalt::log::error("basalt", "short_conv: a kernel of %d taps (3, 4, 7 or 8)", taps);
+                std::exit(1);
+        }
+        check("short_conv");
+        return;
+    }
     switch (taps) {
         case 3: short_conv_kernel<3><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out, pend); break;
         case 4: short_conv_kernel<4><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out, pend); break;

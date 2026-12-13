@@ -72,11 +72,13 @@ bool check_conv(int taps, int H, int T, unsigned seed) {
     float *dbcx = dev(bcx), *dw = dev(w), *dh = dev(hist), *dout = dev(std::vector<float>((size_t) T * H));
     k::short_conv(dbcx, T, H, taps, dw, dh, dout, nullptr);
     const auto out = down(dout, (size_t) T * H), h1 = down(dh, (size_t) H * (taps - 1));
-    // the same rows as two windows (T1 rows, then the rest) from the same history
-    const int T1 = T / 3;
+    // the same rows as windows of at most 16 from the same history (the row-by-row kernel, where a run past
+    // kShortConvRowsFrom rows takes the all-rows one): bitwise the one run
     float *dh2 = dev(hist), *dout2 = dev(std::vector<float>((size_t) T * H));
-    k::short_conv(dbcx, T1, H, taps, dw, dh2, dout2, nullptr);
-    k::short_conv(dbcx + (size_t) T1 * 3 * H, T - T1, H, taps, dw, dh2, dout2 + (size_t) T1 * H, nullptr);
+    for (int t0 = 0; t0 < T; t0 += 16) {
+        const int n = std::min(16, T - t0);
+        k::short_conv(dbcx + (size_t) t0 * 3 * H, n, H, taps, dw, dh2, dout2 + (size_t) t0 * H, nullptr);
+    }
     const auto out2 = down(dout2, (size_t) T * H), h2 = down(dh2, (size_t) H * (taps - 1));
     const double eo = worst_rel(out, ro);
     std::vector<double> rhv(rh.begin(), rh.end());
@@ -102,7 +104,7 @@ bool check_conv(int taps, int H, int T, unsigned seed) {
     const bool commit_same = std::memcmp(h4.data(), h5.data(), h5.size() * 4) == 0 &&
                              std::memcmp(h4.data() + hist.size(), h5.data(), h5.size() * 4) == 0;
     const bool ok = eo < 1e-5 && eh < 1e-6 && split_same && pend_same && commit_same && cudaGetLastError() == cudaSuccess;
-    std::printf("short_conv taps=%d H=%d T=%d: output worst rel %.2e, history %.2e, two windows %s, pending rows %s, "
+    std::printf("short_conv taps=%d H=%d T=%d: output worst rel %.2e, history %.2e, windows of 16 rows %s, pending rows %s, "
                 "commit of %d rows %s: %s\n", taps, H, T, eo, eh, split_same ? "bitwise the same" : "DIFFER",
                 pend_same ? "bitwise the same, history untouched" : "DIFFER", K,
                 commit_same ? "bitwise the in-place history" : "DIFFERS", ok ? "ok" : "FAIL");

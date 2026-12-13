@@ -20,6 +20,9 @@ namespace basalt::kernels {
 
 /// The most taps a short convolution's kernel may have.
 constexpr int kShortConvMaxTaps = 8;
+/// Above this many rows short_conv runs every row at once (a thread a row and channel, the same sums bit for bit) and moves
+/// the history after; up to it, a thread a channel runs the rows in order.
+constexpr int64_t kShortConvRowsFrom = 32;
 
 void short_conv(const float* bcx, int64_t T, int H, int taps, const float* w, float* hist, float* out, void* stream,
                 float* pend = nullptr);
