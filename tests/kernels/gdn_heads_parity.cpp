@@ -1,6 +1,7 @@
 // tests/kernels/gdn_heads_parity.cpp - the prompt path's GDN kernels (gdn_prompt.hpp) at each value-head count they are
 // built for (48: Qwen3.8 27B and Flash-Next; 32: SenseNova Loop 9B) against a double-precision CPU reference: the gates,
-// the conv (history in and out) and the chunked recurrence (output before the norm and the state after the chunk) for a
+// the chunked recurrence with its conv fused in (the history after the chunk, the output before the norm in BF16 and the
+// state after the chunk) for a
 // few value heads, among them heads past the key heads (value head h meets key head h % 16).  The gating projection
 // (gdn_gating_proj) is checked against the same gates of a CPU product.
 // Bars as gdn_chunk_parity's: the chunked recurrence rounds q/k and the update's Delta to BF16.
@@ -165,23 +166,28 @@ bool check(int HV, int64_t T, unsigned seed) {
         }
         for (int j = 0; j < 3; ++j) rhist[(size_t) c * 3 + j] = in(T - 3 + j);
     }
-    float *dh = dev(hist), *dhc = dev(std::vector<float>((size_t) T * C));
-    k::gdn_conv(dh, dev(qkv), dev(cw), dhc, T, nullptr, HV);
-    line("gdn_conv output", compare(down(dhc, (size_t) T * C), rh));
-    line("gdn_conv history", compare(down(dh, (size_t) C * 3), rhist));
+    // the recurrence takes the qkv rows and runs the conv itself (history in, updated to the chunk's last three inputs);
+    // the CPU recurrence reads the CPU conv's output
+    float* dh = dev(hist);
+    std::vector<float> hc((size_t) T * C);
+    for (size_t i = 0; i < hc.size(); ++i) hc[i] = (float) rh[i];
 
-    // the chunked recurrence on the conv's output (q/k not yet normalized), a non-zero state
-    const auto hc = down(dhc, (size_t) T * C);
+    // the chunked recurrence (q/k normalized inside), a non-zero state
     std::vector<float> gate((size_t) T * HV), beta((size_t) T * HV), z((size_t) T * HV * S), st0((size_t) S * HV * S);
     for (size_t i = 0; i < gate.size(); ++i) { gate[i] = -0.02f - 0.8f * u(rng); beta[i] = u(rng); }
     for (auto& v : z) v = nd(rng);
     for (auto& v : st0) v = 0.05f * nd(rng);
-    float *dst = dev(st0), *dy = dev(std::vector<float>((size_t) T * HV * S));
+    float* dst = dev(st0);
+    uint16_t* dy = dev(std::vector<uint16_t>((size_t) T * HV * S));   // the output before the norm, BF16
     void* work = nullptr;
     cudaMalloc(&work, k::gdn_work_bytes(T, HV));
-    k::gdn_recurrence(dst, dhc, dev(gate), dev(beta), dev(z), dev(std::vector<float>(S, 1.0f)), EPS, work, dy, nullptr, T,
-                      nullptr, k::GdnGate::Silu, nullptr, nullptr, nullptr, HV);
-    const auto y = down(dy, (size_t) T * HV * S), st = down(dst, (size_t) S * HV * S);
+    k::gdn_recurrence(dst, dh, dev(qkv), dev(cw), dev(gate), dev(beta), dev(z), dev(std::vector<float>(S, 1.0f)), EPS, work, dy,
+                      nullptr, T, nullptr, k::GdnGate::Silu, nullptr, nullptr, nullptr, HV);
+    line("conv history", compare(down(dh, (size_t) C * 3), rhist));
+    const auto y16 = down(dy, (size_t) T * HV * S);
+    std::vector<float> y(y16.size());
+    for (size_t i = 0; i < y.size(); ++i) y[i] = from_bf(y16[i]);
+    const auto st = down(dst, (size_t) S * HV * S);
     for (int head : {0, 17, HV - 1}) {
         std::vector<double> ro, rs;
         cpu_head(HV, hc, gate, beta, st0, head, T, ro, rs);
