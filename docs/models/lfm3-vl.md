@@ -104,6 +104,18 @@ loops on one token under 5.27's cache, so it cannot generate).
   MLP weights are as far from BF16 as ours (relative error 0.095 on every tensor checked), and it adds 4-bit activations.
   Its GGUF needs llama.cpp b12088 or newer (b12004 gives KLD 7.1, NaN on the CPU). Liquid's quantization-aware distilled
   Q4_0 is further from BF16 than the NVFP4 MLP pack. Liquid publishes no NVFP4 quality numbers.
+- **One stream** (`basalt-bench -t conv,struct,prose -p 512,4096,16384,65536 -- --kv int8`, 5070 Ti at 300 W, Q8_0, one
+  cold run each), against llama.cpp b12004's `llama-bench` on Liquid's Q8_0 GGUF (flash attention, warm mean of 5):
+
+  | Test | Basalt | llama.cpp |
+  |---|---|---|
+  | Prompt 512 | 13,400 t/s | 28,465 t/s |
+  | Prompt 4,096 | 19,505 t/s | 29,690 t/s |
+  | Prompt 16,384 | 16,336 t/s | 27,003 t/s |
+  | Prompt 65,536 | 10,234 t/s | |
+  | Decode | 270-275 tok/s (conv, struct, prose: 700 to 8,192 tokens each) | 337 tok/s (tg128) |
+
+  Basalt's one-stream speed is untuned: the short convolution and windowed attention run on plain kernels.
 - **Image embeddings** against the reference on a 512 x 384 picture:
   - mean cosine similarity 0.99991, relative L2 1.1% (bf16 activations);
   - on a 512 x 512 photo, 0.9998.
