@@ -1,6 +1,6 @@
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
-#include "forward_ops.hpp"
+#include "forward_ops_windowed.hpp"
 
 namespace basalt::dense {
 

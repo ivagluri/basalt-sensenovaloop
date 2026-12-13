@@ -156,8 +156,8 @@ bool decode_drafter(Model& m, std::string& err) {
 }
 
 // A routed-expert model's dense matrices (Q8_0 blocks, which prompt chunks read through MMQ) as Q8 planes on the window gemm for
-// decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter).  Other
-// models read the weights as they are.
+// decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter); with
+// Options::decode_planes a dense model's too, and its head.  Other models read the weights as they are.
 bool decode_planes(Model& m, std::string& err) {
     if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans
         const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
@@ -183,7 +183,7 @@ bool decode_planes(Model& m, std::string& err) {
         }
     }
     m.wd = m.w;
-    if (m.g.moe_experts <= 0) return true;
+    if (m.g.moe_experts <= 0 && !m.o.decode_planes) return true;
     namespace wg = kernels::wgemm;
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;
@@ -209,6 +209,7 @@ bool decode_planes(Model& m, std::string& err) {
         for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
     };
     for (Layer& L : m.wd.layers) layer(L);
+    if (m.o.decode_planes) conv(m.wd.head);
     if (m.o.drafter == Drafter::Mtp) {
         conv(m.wd.mtp.fc);
         layer(m.wd.mtp.layer);
@@ -263,6 +264,7 @@ bool decode_planes(Model& m, std::string& err) {
         need({&L.gate, &L.up});
     };
     for (const Layer& L : m.wd.layers) needs(L);
+    need({&m.wd.head});
     if (m.o.drafter == Drafter::Mtp) {
         need({&m.wd.mtp.fc});
         needs(m.wd.mtp.layer);

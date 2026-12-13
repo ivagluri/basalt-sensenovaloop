@@ -1,5 +1,5 @@
 // src/dense/forward.cpp - a decode window of the dense stack: its commit, its layers' body, and its launch as a graph.
-#include "forward_ops.hpp"
+#include "forward_ops_windowed.hpp"
 
 namespace basalt::dense {
 

@@ -368,7 +368,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
-// ---- sandwich norms, short convolutions and windowed attention (decode windows)
+// ---- sandwich norms (decode windows; the short convolutions and windowed attention: forward_ops_windowed.hpp)
 
 // a sublayer's output projection of the window's readied rows yq into the residual: added as it is, or with `post` (a
 // sandwich norm) RMS-normed first
@@ -382,56 +382,6 @@ static inline void win_out(Model& m, const Linear& l, const void* yq, const floa
     kernels::norm_add_rows(b.tmp, post, m.g.eps, b.x, T, (int) l.rows, s);
 }
 
-// a short convolution's layer (Mixer::ShortConv): its history in st.conv (index ci), moved by the window's commit
-static inline void win_conv(Model& m, SessionState& st, const Layer& L, int ci, int T, cudaStream_t s) {
-    const Geometry& g = m.g;
-    WindowScratch& b = m.ws;
-    const int H = g.n_embd;
-    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
-    prod(m, L.qkv, xq, b.cv, T, s);
-    // the history moves at the commit: the window's inputs wait in the session's conv_pend
-    kernels::short_conv(b.cv, T, H, g.conv_taps, L.conv, st.conv + (size_t) ci * st.conv_floats, b.cvo, s,
-                        st.conv_pend + (size_t) ci * kWindow * H);
-    win_out(m, L.out, wact(m, b.cvo, L.out.type, H, T, s), L.post_mixer_norm, T, s);
-}
-
-// one segment of windowed attention: rows at positions pos0 + t (t < T), each attending causally back over its window
-// (the whole context for 0); `pos_dev` the position read from the device in a captured window
-static inline kernels::GqaWindowSeg window_seg(const Model& m, int il, uint16_t* kc, uint16_t* vc, kernels::KvInt8 q8,
-                                               int64_t pos0, int T, const int32_t* pos_dev) {
-    kernels::GqaWindowSeg sg;
-    const int w = m.g.window_of(il);
-    sg.k_cache = kc;
-    sg.v_cache = vc;
-    sg.pos0 = pos0;
-    sg.T = T;
-    sg.hi = pos0 + T;
-    sg.window = w > 0 ? w : m.o.max_context;
-    sg.cap = m.o.max_context;
-    sg.causal = true;
-    sg.q8 = q8;
-    sg.pos_dev = pos_dev;
-    return sg;
-}
-
-// attention on the windowed kernels (Geometry::attn_windowed): any head width they take, a layer's sliding window
-static inline void win_attn_windowed(Model& m, const Layer& L, int il, uint16_t* kc, uint16_t* vc, int T, int64_t pos,
-                                     cudaStream_t s, kernels::KvInt8 q8) {
-    const Geometry& g = m.g;
-    WindowScratch& b = m.ws;
-    const int H = g.n_embd, hd = g.head_dim;
-    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
-    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
-                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, b.pos0, q8);
-    const kernels::GqaWindowSeg sg = window_seg(m, il, kc, vc, q8, pos, T, b.pos0);
-    kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, hd, &sg, 1, b.attn, m.o.max_context, b.ao, s);
-    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
-    win_out(m, L.o, wact(m, b.ag, L.o.type, (int64_t) g.n_head * hd, T, s), L.post_mixer_norm, T, s);
-}
-
-// The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
 // (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
@@ -763,7 +713,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
 }
 
 
-// ---- sandwich norms, short convolutions and windowed attention (prompt chunks)
+// ---- sandwich norms (prompt chunks)
 
 // the chunk's output projection of rows a [T][cols] into the residual, with `post` (a sandwich norm) RMS-normed first
 static inline void chunk_out(Model& m, const Linear& l, const float* a, int64_t cols, const float* post, int T, cudaStream_t s) {
@@ -776,45 +726,6 @@ static inline void chunk_out(Model& m, const Linear& l, const float* a, int64_t 
     gemm(m, l, b.tmp, T, s);
     if (const float* sc = post_scale(l)) kernels::scale_values(b.tmp, sc, (int64_t) T * l.rows, s);
     kernels::norm_add_rows(b.tmp, post, m.g.eps, residual(b), T, (int) l.rows, s);
-}
-
-static inline void chunk_conv(Model& m, SessionState& st, const Layer& L, int ci, int T, cudaStream_t s) {
-    const Geometry& g = m.g;
-    ChunkScratch& b = m.cs;
-    const int H = g.n_embd;
-    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
-    chunk_act(m, b.xn, L.qkv.type, H, T, s);
-    gemm(m, L.qkv, b.cv, T, s);
-    if (const float* sc = post_scale(L.qkv)) kernels::scale_values(b.cv, sc, (int64_t) T * L.qkv.rows, s);
-    kernels::short_conv(b.cv, T, H, g.conv_taps, L.conv, st.conv + (size_t) ci * st.conv_floats, b.cvo, s);
-    chunk_out(m, L.out, b.cvo, H, L.post_mixer_norm, T, s);
-}
-
-static inline void chunk_attn_windowed(Model& m, const Layer& L, int il, uint16_t* kc, uint16_t* vc, int T, int64_t pos,
-                                       cudaStream_t s, kernels::KvInt8 q8) {
-    const Geometry& g = m.g;
-    ChunkScratch& b = m.cs;
-    const int H = g.n_embd, hd = g.head_dim, AQ = g.n_head * hd;
-    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
-    chunk_act(m, b.xn, L.q.type, H, T, s);
-    gemm(m, L.q, b.qfull, T, s);
-    if (L.k.type != L.q.type) chunk_act(m, b.xn, L.k.type, H, T, s);
-    gemm(m, L.k, b.k, T, s);
-    if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
-    gemm(m, L.v, b.v, T, s);
-    for (const Linear* l : {&L.q, &L.k, &L.v})
-        if (const float* sc = post_scale(*l))
-            kernels::scale_values(l == &L.q ? b.qfull : l == &L.k ? b.k : b.v, sc, (int64_t) T * l->rows, s);
-    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
-                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, nullptr, q8);
-    for (int r0 = 0; r0 < T; r0 += kernels::kGqaMaxWindow) {   // the kernels take kGqaMaxWindow rows a call
-        const int n = std::min(T - r0, kernels::kGqaMaxWindow);
-        const kernels::GqaWindowSeg sg = window_seg(m, il, kc, vc, q8, pos + r0, n, nullptr);
-        kernels::gqa_window_attn_segs(b.qo + (size_t) r0 * AQ, g.n_head, g.n_kv, hd, &sg, 1, b.wattn, m.o.max_context,
-                                      b.ao + (size_t) r0 * AQ, s);
-    }
-    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
-    chunk_out(m, L.o, b.ag, AQ, L.post_mixer_norm, T, s);
 }
 
 static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
@@ -1022,54 +933,6 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
                                       gated ? (uint16_t*) b.xq : nullptr, ntl);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
     win_attn_out(m, L, rows, s, k5);
-}
-
-// A batch window's short convolution: the products over every row, each segment's rows run on with its own session's
-// history. The histories are host pointers in the launch: a captured window of such a model is keyed by its sessions too
-// (batch_graph_key).
-static inline void batch_conv(Model& m, const Layer& L, int ci, const BatchSeg* segs, int S, int rows, cudaStream_t s) {
-    const Geometry& g = m.g;
-    WindowScratch& b = m.ws;
-    const int H = g.n_embd;
-    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
-    prod(m, L.qkv, xq, b.cv, rows, s);
-    for (int k = 0, r0 = 0; k < S; r0 += segs[k].T, ++k) {
-        SessionState& st = *segs[k].st;
-        kernels::short_conv(b.cv + (size_t) r0 * 3 * H, segs[k].T, H, g.conv_taps, L.conv, st.conv + (size_t) ci * st.conv_floats,
-                            b.cvo + (size_t) r0 * H, s, st.conv_pend + (size_t) ci * kWindow * H);
-    }
-    win_out(m, L.out, wact(m, b.cvo, L.out.type, H, rows, s), L.post_mixer_norm, rows, s);
-}
-
-// A batch window's attention on the windowed kernels (Geometry::attn_windowed): the products over every row, each
-// segment's q and k prepared into its session's cells at the position the batch table holds, then every segment's
-// attention in one launch. Cache addresses are host pointers in the launch, as batch_conv's histories.
-static inline void batch_attn_windowed(Model& m, const Layer& L, int il, int ai, const BatchSeg* segs, int S, int rows,
-                                       cudaStream_t s) {
-    const Geometry& g = m.g;
-    WindowScratch& b = m.ws;
-    const int H = g.n_embd, hd = g.head_dim;
-    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
-    const kernels::AttnBatchMeta* meta = batch_ameta(m);
-    const kernels::RopeSpec& rope = g.window_of(il) > 0 ? g.rope_window : g.rope;
-    kernels::GqaWindowSeg sg[kernels::kWindowSegsMax];
-    for (int k = 0, r0 = 0; k < S; r0 += segs[k].T, ++k) {
-        SessionState& st = *segs[k].st;
-        uint16_t *kc = st.kc[(size_t) ai], *vc = st.vc[(size_t) ai];
-        const kernels::KvInt8 q8 = st.kq[(size_t) ai];
-        const int T = segs[k].T;
-        const int32_t* pos_dev = &meta->pos0[k];
-        kernels::attn_qk_prepare(b.qfull + (size_t) r0 * g.n_head * 2 * hd, b.k + (size_t) r0 * g.n_kv * hd,
-                                 b.v + (size_t) r0 * g.n_kv * hd, L.q_norm, L.k_norm, g.eps, rope, b.pos + (size_t) r0 * 3, T,
-                                 g.n_head, g.n_kv, b.qo + (size_t) r0 * g.n_head * hd, kc, vc, segs[k].pos, s, hd, true, 0,
-                                 pos_dev, q8);
-        sg[k] = window_seg(m, il, kc, vc, q8, segs[k].pos, T, pos_dev);
-    }
-    kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, hd, sg, S, b.attn, m.o.max_context, b.ao, s);
-    kernels::attn_gate(b.ao, b.qfull, b.ag, rows, g.n_head, s, hd);
-    win_out(m, L.o, wact(m, b.ag, L.o.type, (int64_t) g.n_head * hd, rows, s), L.post_mixer_norm, rows, s);
 }
 
 }  // namespace forward_detail

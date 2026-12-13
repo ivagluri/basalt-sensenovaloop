@@ -222,6 +222,10 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string projector = "qwen3vl_merger";   ///< its clip.projector_type
+    /// Decode windows read the Q8_0 matrices (the head too) from copies in Q8 planes on the window gemm, as a routed-expert
+    /// model's dense matrices: about the weights' bytes again in VRAM, decode at the window gemm's speed (prompt chunks
+    /// keep reading the blocks through MMQ)
+    bool decode_planes = false;
     std::string arch;                   ///< the architecture name, for messages
 };
 

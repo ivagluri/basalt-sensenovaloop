@@ -3,7 +3,7 @@
 // loaded by the dense stack's loader (qwen35's Loaded) with this model's geometry.
 //
 //   - the pre-tokenizer is lfm2 (llama.cpp's LLAMA_VOCAB_PRE_TYPE_LFM2): the glm4 split, with ignore_merges
-//   - one running request: the dense stack's batch windows do not run short convolutions or windowed attention yet
+//   - up to 64 running requests (the dense stack's batch windows run short convolutions and windowed attention)
 //   - no drafter, so no speculative decoding; one card
 #include "models/lfm3/adapter.hpp"
 
@@ -24,6 +24,7 @@ const qwen35::Variant kVariant = [] {
     v.mtp_spec = 0;
     v.one_card = true;
     v.projector = "lfm3_vl";
+    v.decode_planes = true;   // a small model: its Q8_0 weights twice cost little and decode reads them at the window gemm's speed
     v.validate = validate_meta;
     v.geometry = pack_geometry;
     return v;
