@@ -92,9 +92,9 @@ static inline void chunk_attn_windowed(Model& m, const Layer& L, int il, uint16_
             kernels::scale_values(l == &L.q ? b.qfull : l == &L.k ? b.k : b.v, sc, (int64_t) T * l->rows, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
                              T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, nullptr, q8);
-    if (!q8.k && hd == 128) {   // an fp16 cache: the prompt kernel, the whole chunk in one launch
+    if (hd == 128) {   // the prompt kernel, the whole chunk in one launch (an int8 cache decoded tile by tile)
         const int w = g.window_of(il);
-        kernels::gqa_prompt_attn_window(b.qo, kc, vc, g.n_head, g.n_kv, hd, pos, T, w > 0 ? w : m.o.max_context, q8.cs, b.ao, s);
+        kernels::gqa_prompt_attn_window(b.qo, kc, vc, g.n_head, g.n_kv, hd, pos, T, w > 0 ? w : m.o.max_context, q8, b.ao, s);
     } else {
         for (int r0 = 0; r0 < T; r0 += kernels::kGqaMaxWindow) {   // the window kernels take kGqaMaxWindow rows a call
             const int n = std::min(T - r0, kernels::kGqaMaxWindow);

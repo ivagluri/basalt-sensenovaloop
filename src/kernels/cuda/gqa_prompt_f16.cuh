@@ -23,7 +23,8 @@ namespace {
 // fp16, added to the fp32 output.  Online softmax in fp32.
 //
 // HDT: the head width (256, or 128); WIN: row p sees the cells (p - window, p] only (a sliding window: the block's first
-// tile is its first row's first cell's). scale_log2: the scores' 1/sqrt(HDT) * log2(e).
+// tile is its first row's first cell's). scale_log2: the scores' 1/sqrt(HDT) * log2(e). I8: the cache is q8's int8 one,
+// each tile's K and V decoded to fp16 as it is staged (code x scale, as the decode kernels decode it).
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
 
 template <int HDT>
@@ -35,11 +36,11 @@ struct PromptSmemT {
 };
 using PromptSmem16 = PromptSmemT<HD>;
 
-template <int HDT, bool WIN>
+template <int HDT, bool WIN, bool I8 = false>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
-                                                              int64_t cs, int64_t window, float scale_log2) {
+                                                              int64_t cs, int64_t window, float scale_log2, KvInt8 q8 = {}) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     PromptSmemT<HDT>& sm = *reinterpret_cast<PromptSmemT<HDT>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -77,9 +78,30 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             const int r = i / (HDT / 8), c = (i % (HDT / 8)) * 8;
             const bool ok = c0 + r < cells;
             int64_t cell = ok ? c0 + r : 0;
-            const bool fa = kv_far(far_kv, cell);
-            cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HDT) + c, ok);
-            cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HDT) + c, ok);
+            if constexpr (I8) {
+                uint4 kw = make_uint4(0u, 0u, 0u, 0u), vw = kw;
+                if (ok) {
+                    const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) q8.ks, q8.cs, cell, n_kv, kvh, HDT / 64)[c / 64]));
+                    const float sv = __half2float(__ushort_as_half(kv_head((const uint16_t*) q8.vs, q8.cs, cell, n_kv, kvh, HDT / 64)[c / 64]));
+                    int8_t kb[8], vb[8];
+                    *reinterpret_cast<int2*>(kb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) q8.k, q8.cs, cell, n_kv, kvh, HDT) + c);
+                    *reinterpret_cast<int2*>(vb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) q8.v, q8.cs, cell, n_kv, kvh, HDT) + c);
+                    __half2 kh[4], vh[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        kh[e] = __floats2half2_rn((float) kb[2 * e] * sk, (float) kb[2 * e + 1] * sk);
+                        vh[e] = __floats2half2_rn((float) vb[2 * e] * sv, (float) vb[2 * e + 1] * sv);
+                    }
+                    kw = *reinterpret_cast<uint4*>(kh);
+                    vw = *reinterpret_cast<uint4*>(vh);
+                }
+                *reinterpret_cast<uint4*>(&sm.k[r][c]) = kw;
+                *reinterpret_cast<uint4*>(&sm.v[r][c]) = vw;
+            } else {
+                const bool fa = kv_far(far_kv, cell);
+                cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HDT) + c, ok);
+                cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HDT) + c, ok);
+            }
         }
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
