@@ -86,7 +86,7 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
     // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
     const int64_t p = pos + st_.rope_delta;
     const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
-    const bool grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
+    const bool grid = g_.grid_positions && nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
     std::vector<int32_t> pos3;
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
     for (int at = 0; at < n_rows;) {

@@ -20,6 +20,7 @@ struct Variant {
     model::ModelAdapter::PreTokenizer pretok;
     int mtp_spec = 16;                                ///< the default window with the pack's MTP layer
     bool one_card = false;                            ///< no gpu-mode peer or split
+    const char* projector = "qwen3vl_merger";         ///< the vision/mmproj section's clip.projector_type
     std::string (*validate)(const GgufFile&) = nullptr;
     /// The dense stack's geometry from the pack (qwen35's geometry() and what the variant lays over it); empty err when whole.
     dense::Geometry (*geometry)(const GgufFile&, std::string& err) = nullptr;

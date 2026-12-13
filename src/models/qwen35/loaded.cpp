@@ -404,6 +404,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         if (!file.open(path, err)) return false;
         core::model_sources(file, srcs);
         o.mmproj = srcs.vision;
+        if (variant_) o.projector = variant_->projector;
     }
     // with the KV pool a session holds no cells and the slots are made as the memory allows (attach): one slot and one
     // conversation of the whole context must fit. A floor (--kv-pool full|N) is checked once the slots are made, in
