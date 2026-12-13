@@ -38,6 +38,8 @@ the measurements: [docs/models/sensenova-loop.md](docs/models/sensenova-loop.md)
 
 - One GPU: the loop runs some layers twice, so Basalt's two-card modes are refused.
 - Images and video use the 27B's vision path and are not checked against the reference.
+- DFlash 2 after a long prompt is 6.6% slower than on the earlier upstream base (the drafter's drafts are kept less
+  often); see [Open](docs/models/sensenova-loop.md#open).
 
 ## What the fork changes in Basalt
 

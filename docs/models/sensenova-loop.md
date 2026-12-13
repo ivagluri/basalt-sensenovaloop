@@ -103,6 +103,16 @@ Quality against BF16 (wikitext-2 test, 512-token chunks, two chunks: a first loo
 | [Kaleto/SenseNova-Loop-9B-NVFP4-MLP](https://huggingface.co/Kaleto/SenseNova-Loop-9B-NVFP4-MLP), converted as it is | 8.2 GiB | 11.956 | 0.0905 | 87.45% |
 | [Kaleto/SenseNova-Loop-9B-NVFP4](https://huggingface.co/Kaleto/SenseNova-Loop-9B-NVFP4), converted as it is | 7.2 GiB | 12.097 | 0.1396 | 86.67% |
 
+## Open
+
+- DFlash 2 after a long prompt is 6.6% slower on upstream main `cf9bae44c` than on the earlier base (`ecbc548c4`):
+  RTX 5070 Ti, Q8_0 + DFlash 2, `long5000.ids` (4,757 tokens), 256 tokens greedy at `--spec 8`: 1,313 ms against 1,232
+  (three runs each, within 0.5%). The output is the same and a window costs the same (draft 2.7 ms, verify 23 ms); the
+  drafter's drafts are kept less often, 208 of 357 against 213 of 329, so 51 windows against 47. After the 49-token
+  `code.ids` the two are level (62 windows against 61). Not found yet; a guess is the BF16 prompt path of upstream's GDN
+  recurrence (conv fused in) moving the features the drafter reads from the prompt. The KLD gate moved the other way
+  (0.00352 against 0.00361, top-1 98.63% against 97.65%).
+
 ## Not checked yet
 
 - A `qwen35` pack before and after, unchanged in tokens and speed (the shared changes are meant to be inert for it).
