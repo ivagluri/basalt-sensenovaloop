@@ -22,7 +22,7 @@ void check(const char* what) {
 // channel c = blk * blockDim.x + thread: its T rows in order, its history in registers
 template <int TAPS>
 __device__ void short_conv_stage(int blk, const float* __restrict__ bcx, int64_t T, int H, const float* __restrict__ w,
-                                 float* __restrict__ hist, float* __restrict__ out) {
+                                 float* __restrict__ hist, float* __restrict__ out, float* __restrict__ pend) {
     const int c = blk * (int) blockDim.x + (int) threadIdx.x;
     if (c >= H) return;
     float k[TAPS], win[TAPS - 1];
@@ -37,17 +37,38 @@ __device__ void short_conv_stage(int blk, const float* __restrict__ bcx, int64_t
 #pragma unroll
         for (int i = 0; i < TAPS - 1; ++i) y += k[i] * win[i];
         out[(size_t) t * H + c] = r[H + c] * y;
+        if (pend) pend[(size_t) t * H + c] = u;
 #pragma unroll
         for (int i = 0; i < TAPS - 2; ++i) win[i] = win[i + 1];
         win[TAPS - 2] = u;
     }
+    if (pend) return;   // a decode window: the history moves at its commit (short_conv_commit)
 #pragma unroll
     for (int i = 0; i < TAPS - 1; ++i) hist[(size_t) c * (TAPS - 1) + i] = win[i];
 }
 
 template <int TAPS>
-__global__ void short_conv_kernel(const float* bcx, int64_t T, int H, const float* w, float* hist, float* out) {
-    short_conv_stage<TAPS>((int) blockIdx.x, bcx, T, H, w, hist, out);
+__global__ void short_conv_kernel(const float* bcx, int64_t T, int H, const float* w, float* hist, float* out, float* pend) {
+    short_conv_stage<TAPS>((int) blockIdx.x, bcx, T, H, w, hist, out, pend);
+}
+
+// layer blockIdx.y, channel c: the history after its first n pending inputs
+template <int TAPS>
+__global__ void short_conv_commit_kernel(float* hist, const float* pend, int n, int H, size_t hist_stride, size_t pend_stride) {
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= H) return;
+    float* h = hist + (size_t) blockIdx.y * hist_stride + (size_t) c * (TAPS - 1);
+    const float* p = pend + (size_t) blockIdx.y * pend_stride + c;
+    float win[TAPS - 1];
+#pragma unroll
+    for (int i = 0; i < TAPS - 1; ++i) win[i] = h[i];
+    for (int t = 0; t < n; ++t) {
+#pragma unroll
+        for (int i = 0; i < TAPS - 2; ++i) win[i] = win[i + 1];
+        win[TAPS - 2] = p[(size_t) t * H];
+    }
+#pragma unroll
+    for (int i = 0; i < TAPS - 1; ++i) h[i] = win[i];
 }
 
 // row `row`: its RMS over H values, then x += bf16 of the sum (a block of 256 threads per row)
@@ -78,20 +99,38 @@ __global__ void norm_add_kernel(const float* y, const float* w, float eps, uint1
 
 }  // namespace
 
-void short_conv(const float* bcx, int64_t T, int H, int taps, const float* w, float* hist, float* out, void* stream) {
+void short_conv(const float* bcx, int64_t T, int H, int taps, const float* w, float* hist, float* out, void* stream,
+                float* pend) {
     if (T <= 0) return;
     const dim3 grid((unsigned) ((H + 127) / 128));
     const cudaStream_t s = (cudaStream_t) stream;
     switch (taps) {
-        case 3: short_conv_kernel<3><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
-        case 4: short_conv_kernel<4><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
-        case 7: short_conv_kernel<7><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
-        case 8: short_conv_kernel<8><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
+        case 3: short_conv_kernel<3><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out, pend); break;
+        case 4: short_conv_kernel<4><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out, pend); break;
+        case 7: short_conv_kernel<7><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out, pend); break;
+        case 8: short_conv_kernel<8><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out, pend); break;
         default:
             basalt::log::error("basalt", "short_conv: a kernel of %d taps (3, 4, 7 or 8)", taps);
             std::exit(1);
     }
     check("short_conv");
+}
+
+void short_conv_commit(float* hist, const float* pend, int n, int H, int taps, int n_layers, size_t hist_stride,
+                       size_t pend_stride, void* stream) {
+    if (n <= 0 || n_layers <= 0) return;
+    const dim3 grid((unsigned) ((H + 127) / 128), (unsigned) n_layers);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (taps) {
+        case 3: short_conv_commit_kernel<3><<<grid, 128, 0, s>>>(hist, pend, n, H, hist_stride, pend_stride); break;
+        case 4: short_conv_commit_kernel<4><<<grid, 128, 0, s>>>(hist, pend, n, H, hist_stride, pend_stride); break;
+        case 7: short_conv_commit_kernel<7><<<grid, 128, 0, s>>>(hist, pend, n, H, hist_stride, pend_stride); break;
+        case 8: short_conv_commit_kernel<8><<<grid, 128, 0, s>>>(hist, pend, n, H, hist_stride, pend_stride); break;
+        default:
+            basalt::log::error("basalt", "short_conv_commit: a kernel of %d taps (3, 4, 7 or 8)", taps);
+            std::exit(1);
+    }
+    check("short_conv_commit");
 }
 
 void norm_add_rows(const float* y, const float* w, float eps, uint16_t* x, int64_t T, int H, void* stream) {
