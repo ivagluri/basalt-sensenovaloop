@@ -130,9 +130,18 @@ class Plan:
         """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
         return {}
 
-    def __init__(self, ck: C.Checkpoint, head: str | None = None):
-        tc = ck.text
-        self.ck = ck
+    def vision(self, job, tmp: pathlib.Path, name: str, kv: dict) -> dict:
+        """The vision sections (the qwen3-VL tower as vision/mmproj, the text vocabulary beside it); the `meta` entries."""
+        mp = tmp / "mmproj.gguf"
+        mmproj(self.ck, mp, name)
+        job.file("vision/mmproj", mp)
+        tv = tmp / "text_vocab.gguf"
+        text_vocab(kv, tv)
+        job.file("vision/text_vocab", tv)
+        return {"vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"}}
+
+    def _check_config(self, tc):
+        """config.json's text model is one this plan converts."""
         if tc.get("model_type") != self.TEXT_TYPE:
             raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')}, expected {self.TEXT_TYPE}")
         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
@@ -141,6 +150,11 @@ class Plan:
         if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
+
+    def __init__(self, ck: C.Checkpoint, head: str | None = None):
+        tc = ck.text
+        self.ck = ck
+        self._check_config(tc)
         self.tensors: dict[str, Tensor] = {}
         # NVFP4 tensor -> (its tensor-scale source, True when that holds the reciprocal: compressed-tensors'
         # weight_global_scale, Model Optimizer's weight_scale_2 is the scale); F8 tensor -> (its weight_scale, False)
@@ -879,12 +893,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
-            tv = pathlib.Path(tmp) / "text_vocab.gguf"
-            text_vocab(kv, tv)
-            job.file("vision/text_vocab", tv)
+            vis = plan.vision(job, pathlib.Path(tmp), name, kv)
             extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
@@ -906,7 +915,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 **extra,
-                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
+                **vis,
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
                                "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"}}

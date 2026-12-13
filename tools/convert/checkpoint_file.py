@@ -44,6 +44,8 @@ class Checkpoint:
         index = self.dir / "model.safetensors.index.json"
         listed = set(json.loads(index.read_text(encoding="utf-8")).get("weight_map", {}).values()) if index.is_file() else set()
         self.shards = [p for p in self.files if re.fullmatch(shard, p.name) or p.name in listed]
+        if not self.shards and not single:   # a checkpoint of one file (no index, no numbered shards)
+            self.shards = [p for p in self.files if p.name == "model.safetensors"]
         if not self.shards:
             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
         side = side or {}

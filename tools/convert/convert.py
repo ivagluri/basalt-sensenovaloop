@@ -685,7 +685,8 @@ def main():
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default), to NVFP4, or to Q8_0")
     ap.add_argument("--mlp-nvfp4", action="store_true",
-                    help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+                    help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8); with an "
+                         "lfm3_vl one, rounded from BF16 (the rest Q8_0)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
@@ -853,8 +854,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
-        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
-            ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified", "lfm3_vl"):
+            ap.error("--mlp-nvfp4 goes with a gemma4 or lfm3_vl --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
@@ -895,6 +896,10 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "sensenova_loop":
             import checkpoint_sensenova_loop as L
             L.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "lfm3_vl":
+            import checkpoint_lfm3 as F
+            F.build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
