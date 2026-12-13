@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -81,10 +82,31 @@ bool check_conv(int taps, int H, int T, unsigned seed) {
     std::vector<double> rhv(rh.begin(), rh.end());
     const double eh = worst_rel(h1, rhv);
     const bool split_same = std::memcmp(out.data(), out2.data(), out.size() * 4) == 0 && std::memcmp(h1.data(), h2.data(), h1.size() * 4) == 0;
-    const bool ok = eo < 1e-5 && eh < 1e-6 && split_same && cudaGetLastError() == cudaSuccess;
-    std::printf("short_conv taps=%d H=%d T=%d: output worst rel %.2e, history %.2e, two windows %s: %s\n", taps, H, T, eo, eh,
-                split_same ? "bitwise the same" : "DIFFER", ok ? "ok" : "FAIL");
-    for (float* p : {dbcx, dw, dh, dout, dh2, dout2}) cudaFree(p);
+    // a decode window: the same outputs with the history left alone and the inputs pending; then its commit of K rows
+    // (two layers in one launch) against the in-place run of those K rows alone
+    const int K = std::max(1, T / 2);
+    float *dh3 = dev(hist), *dout3 = dev(std::vector<float>((size_t) T * H));
+    float* dpend = dev(std::vector<float>((size_t) 2 * T * H));
+    float* dh4 = dev(std::vector<float>((size_t) 2 * H * (taps - 1)));
+    cudaMemcpy(dh4, hist.data(), hist.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dh4 + hist.size(), hist.data(), hist.size() * 4, cudaMemcpyHostToDevice);
+    k::short_conv(dbcx, T, H, taps, dw, dh3, dout3, nullptr, dpend);
+    cudaMemcpy(dpend + (size_t) T * H, dpend, (size_t) T * H * 4, cudaMemcpyDeviceToDevice);
+    const auto out3 = down(dout3, (size_t) T * H), h3 = down(dh3, hist.size());
+    k::short_conv_commit(dh4, dpend, K, H, taps, 2, hist.size(), (size_t) T * H, nullptr);
+    float *dh5 = dev(hist), *dout5 = dev(std::vector<float>((size_t) K * H));
+    k::short_conv(dbcx, K, H, taps, dw, dh5, dout5, nullptr);
+    const auto h4 = down(dh4, 2 * hist.size()), h5 = down(dh5, hist.size());
+    const bool pend_same = std::memcmp(out.data(), out3.data(), out.size() * 4) == 0 &&
+                           std::memcmp(h3.data(), hist.data(), hist.size() * 4) == 0;
+    const bool commit_same = std::memcmp(h4.data(), h5.data(), h5.size() * 4) == 0 &&
+                             std::memcmp(h4.data() + hist.size(), h5.data(), h5.size() * 4) == 0;
+    const bool ok = eo < 1e-5 && eh < 1e-6 && split_same && pend_same && commit_same && cudaGetLastError() == cudaSuccess;
+    std::printf("short_conv taps=%d H=%d T=%d: output worst rel %.2e, history %.2e, two windows %s, pending rows %s, "
+                "commit of %d rows %s: %s\n", taps, H, T, eo, eh, split_same ? "bitwise the same" : "DIFFER",
+                pend_same ? "bitwise the same, history untouched" : "DIFFER", K,
+                commit_same ? "bitwise the in-place history" : "DIFFERS", ok ? "ok" : "FAIL");
+    for (float* p : {dbcx, dw, dh, dout, dh2, dout2, dh3, dout3, dpend, dh4, dh5, dout5}) cudaFree(p);
     return ok;
 }
 
