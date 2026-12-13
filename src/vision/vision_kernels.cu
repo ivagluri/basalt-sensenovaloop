@@ -564,6 +564,119 @@ __global__ void pool_finish_k(const float* x, const float* bias, const float* sc
     for (int i = 0; i < 36; ++i) y[(size_t) row * E + i * 32 + lane] = __float2bfloat16_rn(v[i] * inv);
 }
 
+
+// ---- the gated-convolution tower: 1024 wide, RMS norms, gated 3 x 3 convolutions over the patch grid, grouped-query attention
+constexpr int LE = 1024, LD = 64, LQ = 16, LKV = 8;   // width, head width, query heads, key/value heads
+
+// patch row and column -> merge-order row
+__device__ __forceinline__ int merge_row(int py, int px, int gx) {
+    return (((py >> 1) * (gx >> 1) + (px >> 1)) << 2) + ((py & 1) << 1) + (px & 1);
+}
+
+// one warp a row of 1024: x / sqrt(mean(x^2) + eps) * w, as bf16 into y, or fp32 back into x (y null)
+__global__ void gconv_rmsnorm_k(float* x, const float* w, __nv_bfloat16* y, int n, float eps) {
+    constexpr int V = LE / 32;
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (row >= n) return;
+    float* xr = x + (size_t) row * LE;
+    float v[V];
+    float q = 0.f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) { v[i] = xr[i * 32 + lane]; q += v[i] * v[i]; }
+    const float inv = 1.0f / sqrtf(warp_sum(q) / LE + eps);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int c = i * 32 + lane;
+        const float r = v[i] * inv * w[c];
+        if (y) y[(size_t) row * LE + c] = __float2bfloat16_rn(r);
+        else xr[c] = r;
+    }
+}
+
+// one thread a (row, channel): g [n][3 LE] holds the input gate B, the output gate C and the input x of each merge-order
+// row; y = C * (the depthwise 3 x 3 kernel over B * x on the raster grid, zero past its edges), bf16
+__global__ void gconv_conv_k(const float* g, const float* w9, __nv_bfloat16* y, int gx, int gy) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t n = (size_t) gx * gy;
+    if (i >= n * LE) return;
+    const int t = (int) (i / LE), c = (int) (i % LE);
+    int py, px;
+    patch_pos(t, gx, py, px);
+    float s = 0.f;
+#pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int qy = py + dy;
+        if (qy < 0 || qy >= gy) continue;
+#pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int qx = px + dx;
+            if (qx < 0 || qx >= gx) continue;
+            const float* r = g + (size_t) merge_row(qy, qx, gx) * 3 * LE;
+            s += w9[c * 9 + (dy + 1) * 3 + (dx + 1)] * (r[c] * r[2 * LE + c]);
+        }
+    }
+    y[i] = __float2bfloat16_rn(g[(size_t) t * 3 * LE + LE + c] * s);
+}
+
+// one block a merge-order row: g [n][2048] (q: 16 heads, k: 8, v: 8, of 64) -> the fp16 head-major q, k, v of 16 heads;
+// q and k heads RMS-normed with their weight and turned by the axial rotary (dims d and d + 32 a pair; the angle of dim d
+// is the row's patch row (d % 32 < 16) or column times theta^(-2 (d % 16) / 32)); key/value head j serves heads 2j, 2j + 1
+__global__ void gconv_qkv_k(const float* g, const float* qn, const float* kn, __half* q, __half* k, __half* v, int n, int gx,
+                          float theta, float eps) {
+    constexpr int W = (LQ + 2 * LKV) * LD, NH = LQ + LKV;
+    __shared__ float row[W];
+    __shared__ float inv[NH];
+    const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int c = tid; c < W; c += blockDim.x) row[c] = g[(size_t) t * W + c];
+    __syncthreads();
+    for (int hh = warp; hh < NH; hh += blockDim.x / 32) {
+        const float a = row[hh * LD + lane], b = row[hh * LD + 32 + lane];
+        const float ss = warp_sum(a * a + b * b);
+        if (lane == 0) inv[hh] = 1.0f / sqrtf(ss / LD + eps);
+    }
+    __syncthreads();
+    int py, px;
+    patch_pos(t, gx, py, px);
+    for (int idx = tid; idx < NH * LD; idx += blockDim.x) {
+        const int hh = idx / LD, d = idx % LD, d2 = d < 32 ? d + 32 : d - 32;
+        const float* nw = hh < LQ ? qn : kn;
+        const float a = row[hh * LD + d] * inv[hh] * nw[d], b = row[hh * LD + d2] * inv[hh] * nw[d2];
+        const int j = d & 31, fi = j & 15;
+        const float freq = 1.0f / powf(theta, (float) (2 * fi) / 32.0f);
+        const float ang = (float) (j < 16 ? py : px) * freq;
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        const __half r = __float2half_rn(a * cs + (d < 32 ? -b : b) * sn);
+        if (hh < LQ) q[((size_t) hh * n + t) * LD + d] = r;
+        else {
+            const int kh = hh - LQ;
+            k[((size_t) (2 * kh) * n + t) * LD + d] = r;
+            k[((size_t) (2 * kh + 1) * n + t) * LD + d] = r;
+        }
+    }
+    for (int idx = tid; idx < LKV * LD; idx += blockDim.x) {
+        const int kh = idx / LD, d = idx % LD;
+        const __half r = __float2half_rn(row[NH * LD + idx]);
+        v[((size_t) (2 * kh) * n + t) * LD + d] = r;
+        v[((size_t) (2 * kh + 1) * n + t) * LD + d] = r;
+    }
+}
+
+// y[t][c] = bf16(silu(g[t][c]) * g[t][f + c]): the gate's and the up product's outputs side by side in g [n][2f]
+__global__ void gconv_silu_gate_k(const float* g, __nv_bfloat16* y, size_t total, int f) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const size_t r = i / f;
+    const int c = (int) (i % f);
+    const float a = g[r * 2 * f + c], b = g[r * 2 * f + f + c];
+    y[i] = __float2bfloat16_rn(a / (1.0f + expf(-a)) * b);
+}
+
+__global__ void add_k(float* x, const float* g, size_t total) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] += g[i];
+}
+
 inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per - 1) / per); }
 
 }  // namespace
@@ -664,6 +777,23 @@ void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
                         cudaStream_t s) {
     if (m > 0) pool_finish_k<<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+}
+
+void launch_gconv_rmsnorm(float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s) {
+    gconv_rmsnorm_k<<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps);
+}
+void launch_gconv_conv(const float* g, const float* w9, __nv_bfloat16* y, int gx, int gy, cudaStream_t s) {
+    gconv_conv_k<<<blocks((size_t) gx * gy * LE, 256), 256, 0, s>>>(g, w9, y, gx, gy);
+}
+void launch_gconv_qkv(const float* g, const float* q_norm, const float* k_norm, __half* q, __half* k, __half* v, int n, int gx,
+                    float theta, float eps, cudaStream_t s) {
+    gconv_qkv_k<<<n, 256, 0, s>>>(g, q_norm, k_norm, q, k, v, n, gx, theta, eps);
+}
+void launch_gconv_silu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s) {
+    gconv_silu_gate_k<<<blocks((size_t) n * f, 256), 256, 0, s>>>(g, y, (size_t) n * f, f);
+}
+void launch_add(float* x, const float* g, size_t count, cudaStream_t s) {
+    add_k<<<blocks(count, 256), 256, 0, s>>>(x, g, count);
 }
 
 }  // namespace basalt::vision

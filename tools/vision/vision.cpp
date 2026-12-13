@@ -91,8 +91,9 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
 }
 
 const char* const kUsage =
-    "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]\n"
-    "  reads the projector in place from the model file's vision/mmproj section;\n"
+    "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N] [--projector TYPE]\n"
+    "  reads the projector in place from the model file's vision/mmproj section (of TYPE, default qwen3vl_merger;\n"
+    "  lfm3_vl runs on the GPU only);\n"
     "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
     "  --gpu runs the encoder on the GPU, else on the CPU\n";
@@ -103,6 +104,7 @@ int main(int argc, char** argv) {
     std::string model;
     bool gpu = false;
     int threads = 0, max_tokens = 0;
+    std::string projector = "qwen3vl_merger";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -117,6 +119,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") gpu = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
+        else if (a == "--projector") projector = next();
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (model.empty()) {
@@ -143,7 +146,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         return 1;
     }
-    if (!mp.open(file.range("vision/mmproj"), err)) { std::printf("ERR cannot load the vision encoder %s: %s\n", model.c_str(), err.c_str()); std::fflush(stdout); return 1; }
+    if (!mp.open(file.range("vision/mmproj"), err, projector.c_str())) { std::printf("ERR cannot load the vision encoder %s: %s\n", model.c_str(), err.c_str()); std::fflush(stdout); return 1; }
     Geometry geo;
     if (max_tokens > 0) geo.max_tokens = std::max(max_tokens, geo.min_tokens);
     if (threads <= 0) threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);

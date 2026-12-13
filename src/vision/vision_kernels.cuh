@@ -107,4 +107,22 @@ void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
                         cudaStream_t s);
 
+// The gated-convolution tower: 16-pixel patches in merge order (as the Qwen3-VL processors cut them), 1024 wide, RMS norms, gated
+// depthwise 3 x 3 convolutions over the patch grid, grouped-query attention (16 query heads, 8 key/value heads, 64 wide)
+// with q and k normed per head and an axial 2D rotary, a SwiGLU MLP.
+/// x[t] / sqrt(mean(x[t]^2) + eps) * w: as bf16 into y, or (y null) fp32 back into x; rows of 1024.
+void launch_gconv_rmsnorm(float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s);
+/// g [gx gy][3072] (input gate B, output gate C, input x of each merge-order row) -> y [gx gy][1024] bf16:
+/// C * conv3x3(B * x), the depthwise kernel w9 [1024][9] over the raster grid with zero padding.
+void launch_gconv_conv(const float* g, const float* w9, __nv_bfloat16* y, int gx, int gy, cudaStream_t s);
+/// g [n][2048] (q of 16 heads, k and v of 8, 64 wide) into the fp16 head-major q, k, v of 16 heads [16][n][64]: q and k
+/// heads RMS-normed (q_norm, k_norm, 64 each) and turned (dims d, d + 32 a pair; patch row for d % 32 < 16, else column;
+/// frequency theta^(-2 (d % 16) / 32)); key/value head j copied to heads 2j and 2j + 1.
+void launch_gconv_qkv(const float* g, const float* q_norm, const float* k_norm, __half* q, __half* k, __half* v, int n, int gx,
+                    float theta, float eps, cudaStream_t s);
+/// y[t][c] = bf16(silu(g[t][c]) * g[t][f + c]): the gate's and the up product's outputs side by side in g [n][2f].
+void launch_gconv_silu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s);
+/// x[i] += g[i] for i < count
+void launch_add(float* x, const float* g, size_t count, cudaStream_t s);
+
 }  // namespace basalt::vision
