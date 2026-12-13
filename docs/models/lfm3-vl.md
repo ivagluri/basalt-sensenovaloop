@@ -1,8 +1,9 @@
 # LFM3-VL-2B
 
 LiquidAI's small vision-language model (`lfm3`), on the shared dense stack. It runs with the same command as any model:
-`basalt serve PACK` (`vision: dynamic` for images and video). It reads text, images and video on one card, with one
-conversation at a time. There is no published pack.
+`basalt serve PACK` (`vision: dynamic` for images and video). It reads text, images and video on one card, with up to 64
+conversations at once. There is no published pack. The same engine model runs the rest of the LFM3 family (LFM3-1.7B,
+LFM3-Omni-2B and LFM3-Audio-2B; see [The LFM3 family](#the-lfm3-family)).
 
 ## Pack
 
@@ -20,6 +21,31 @@ python3 tools/convert/convert.py --checkpoint LFM3-VL-2B --name "LFM3-VL-2B" --o
 - The vision tower and projector go to `vision/mmproj` as a clip GGUF of projector type `lfm3_vl`. Its matrices are BF16,
   and its patch product, norms and conv kernels F32.
 - Sizes: Q8_0 2.63 GiB, of which the vision tower is 0.36 GiB. The token embedding (0.49 GiB) stays in page-locked RAM.
+
+## The LFM3 family
+
+LiquidAI's other LFM3 checkpoints hold the same language model (24 layers of the same kinds and widths, the same
+tokenizer), beside other parts. `convert.py --checkpoint` takes each of them as it takes LFM3-VL-2B
+(`checkpoint_lfm3.LAYOUTS`): it converts the language model, and a vision tower where there is one.
+
+| Checkpoint | Its language model | The pack | Input |
+|---|---|---|---|
+| [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) | `model.language_model.*` | text and `vision/mmproj` | text, images, video |
+| [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) | `model.*` (alone) | text, 2.27 GiB | text |
+| [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) | `model.language_model.*` | text and `vision/mmproj`, 2.63 GiB | text, images |
+| [LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B) | `lfm.model.*` | text, 2.27 GiB | text |
+
+- Omni's audio encoder, depth decoder and codec, and Audio's, are not converted: Basalt has no audio input or output, so
+  these run as language models. Omni's vision tower is LFM3-VL's kind, and its config names no vision-start token (the
+  converter takes `<|vision_start|>` from its tokenizer).
+- Each pack carries its own chat template. Omni's turns thinking off unless asked; Audio's has no thinking switch (the
+  model still thinks when the request asks for it).
+- Checked against transformers' native `Lfm3ForCausalLM` on each checkpoint's language model (zero-tail rotary, FP32,
+  no cache; the same script gives the LFM3-VL reference exactly): greedy Q8_0 64 of 64 tokens on a code prompt and 16 of
+  16 after a 1,500-token prompt, for each. `--diag-batch-check` and the mixed-step check pass at 4 conversations; tool
+  calls parse; Omni describes the 76-picture photo test (14.4 images/s at 16 at once on the 5070 Ti, its answers twice
+  VL-2B's length), its 16-at-once answers the same as one at a time. Omni's video is not checked.
+- LFM3-1.7B on the 5070 Ti decodes and reads prompts as LFM3-VL-2B does (325-331 tok/s; 26,770 t/s at 16,384 tokens).
 
 ## Architecture
 

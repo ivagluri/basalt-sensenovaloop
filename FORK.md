@@ -15,7 +15,8 @@ decoding without drafting, 71 to 106 with MTP); numbers in the [model guide](doc
 With `--drafter`, the pack carries the official DFlash 2 drafter: 157 tokens/s after a short coding prompt and 225
 after a 4,757-token one, against 46 without drafting.
 
-**LFM3-VL-2B** (branch `lfm3`): LiquidAI's small vision-language model, with text, images and video on one card. It
+**LFM3-VL-2B** (branch `lfm3`, with LFM3-1.7B, LFM3-Omni-2B and LFM3-Audio-2B as language models on the same engine
+model, Omni with images too): LiquidAI's small vision-language model, with text, images and video on one card. It
 adds gated short convolutions, sliding-window attention and sandwich norms to the dense stack, and an `lfm3_vl` tower to the
 vision encoder. Its greedy text and image descriptions match the checkpoint's reference. With 16 conversations at once it
 reads the 76-image photo test at 32.1 images/s on an RTX 5070 Ti (llama.cpp: 16.3 on the same card); one stream reads
