@@ -18,7 +18,7 @@ after a 4,757-token one, against 46 without drafting.
 **LFM3-VL-2B** (branch `lfm3`): LiquidAI's small vision-language model, with text, images and video on one card. It
 adds gated short convolutions, sliding-window attention and sandwich norms to the dense stack, and an `lfm3_vl` tower to the
 vision encoder. Its greedy text and image descriptions match the checkpoint's reference. With 16 conversations at once it
-reads the 76-image photo test at 18.8 images/s on an RTX 5060 Ti (llama.cpp: 16.3 on a 5070 Ti). Guide:
+reads the 76-image photo test at 28.6 images/s on an RTX 5070 Ti (llama.cpp: 16.3 on the same card). Guide:
 [docs/models/lfm3-vl.md](docs/models/lfm3-vl.md).
 
 ## Quick start

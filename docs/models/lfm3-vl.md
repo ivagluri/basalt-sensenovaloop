@@ -113,6 +113,7 @@ loops on one token under 5.27's cache, so it cannot generate).
 
   | Engine | GPU | One at a time | 16 at once |
   |---|---|---|---|
+  | Basalt, 16 slots | 5070 Ti | 9.2 img/s | 28.6 img/s |
   | Basalt, 16 slots | 5060 Ti | 5.8 img/s | 18.8 img/s |
   | Basalt, one slot (before batch windows) | 5070 Ti | 9.2 img/s | 9.4 img/s |
   | llama.cpp (b12004, Q8_0 + BF16 mmproj) | 5070 Ti | 8.2 img/s | 16.3 img/s |
