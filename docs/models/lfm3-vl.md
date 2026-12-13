@@ -35,8 +35,11 @@ head. The `qwen35` loader (`qwen35::Loaded`) loads it onto the dense stack (`src
   The attention layers have 16 query heads and 4 KV heads of 128, with q/k RMS norms and a per-head sigmoid gate.
 - **Norms:** a sandwich around each sublayer: an input norm, and a norm on its output before the residual add
   (`post_mixer_norm`, `post_ffn_norm`).
-- **Rope:** every head dimension is turned (as transformers' native `lfm3` and Liquid's GGUF do). θ is 1e6 on full layers
-  and 1e4 on windowed ones (`Geometry::rope_window`).
+- **Rope:** dims d and d + 64 are paired. On full-attention layers only the first 32 pairs turn, at the whole head's
+  progression (θ^(-2i/128)), and the other 32 keep frequency 0: the checkpoint's `partial_rotary_factor` 0.5 as its own
+  `modeling_lfm3.py` and Liquid's GGUF (`rope_freqs`) apply it (`RopeSpec::angles`, pack keys `lfm3.rope.angles` and
+  `rope.angles_swa`). Windowed layers turn all 64. θ is 1e6 on full layers and 1e4 on windowed ones
+  (`Geometry::rope_window`). transformers' native `lfm3` ignores the factor and turns every pair.
 - **Windowed attention:** the layers keep every cell, as the full layers do, and attend over the last 256 positions
   (`Geometry::windows`). Ring buffers would save about 11 KiB a token per windowed layer; they are not built.
 - **Tokenizer:** byte-level BPE with ignore_merges and the `lfm2` split (glm4's rules with case-blind contractions). The
@@ -46,7 +49,8 @@ head. The `qwen35` loader (`qwen35::Loaded`) loads it onto the dense stack (`src
 
 ## Vision
 
-The tower is the encoder's gated-convolution tower (`src/vision/encoder_cuda.cu`, `gconv`), with its kernels in `src/vision/vision_kernels.cu` (`gconv_*`). The projector file's type is `lfm3_vl`.
+The tower is the encoder's gated-convolution tower (`src/vision/encoder_cuda.cu`, `gconv`), with its kernels in
+`src/vision/vision_kernels.cu` (`gconv_*`). The projector file's type is `lfm3_vl`.
 
 - **Input:** Qwen3-VL's preprocessing as is: smart resize to 32-pixel cells, mean and std 0.5, 16-pixel patches in 2 x 2
   merge order, and a picture's two temporal taps summed.
@@ -68,21 +72,30 @@ windowed attention. Drafting is refused (`--spec 0`). The KV cache is fp16 or in
 
 ## Measurements
 
-These are 2026-12-13 runs of the `lfm3` branch on the 5060 Ti (180 W limit) and 5070 Ti (300 W limit). The references use transformers 5.27.1's native
-`lfm3_vl` in FP32 on the CPU. The checkpoint's own remote code, written for 5.21, loops on one token under 5.27.
+These are 2026-12-13 runs of the `lfm3` branch on the 5060 Ti (180 W limit) and 5070 Ti (300 W limit). The references use
+transformers 5.27.1's native `lfm3_vl` in FP32 on the CPU, with its full-attention layers' rotary patched to the
+checkpoint's zero-tail rule: its logits then equal the checkpoint's own remote code exactly (written for 5.21, that code
+loops on one token under 5.27's cache, so it cannot generate).
 
-- **Greedy text (Q8_0):** 64 of 64 tokens on a code prompt and 48 of 48 after a 1,500-token prompt match the reference's
-  uncached forward. transformers' cached `generate()` drifts once a prompt passes the 256-position window, so use the
-  uncached forward as the reference.
-- **Quality:** on 20 chunks of wikitext against the BF16 reference (5070 Ti):
+- **Greedy text (Q8_0):** 64 of 64 tokens on a code prompt match the reference's uncached forward; after a 1,500-token
+  prompt, 40 of 48, up to a near-tie (top-2 gap 0.19). transformers' cached `generate()` drifts once a prompt passes the
+  256-position window, so use the uncached forward as the reference.
+- **Quality:** on 20 chunks of wikitext against the BF16 reference (5060 Ti; decode speed from the 5070 Ti):
 
-  | Pack | KLD | Same top-1 | Decode, 256 tokens |
-  |---|---|---|---|
-  | Q8_0 | 0.00343 | 96.5% | 279 tok/s |
-  | NVFP4 MLP | 0.101 | 81.9% | 391 tok/s |
-  | NVFP4 MLP + head | 0.111 | 81.0% | 416 tok/s |
+  | Pack | KLD | Same top-1 | PPL vs BF16 | Decode, 256 tokens |
+  |---|---|---|---|---|
+  | Q8_0 | 0.00365 | 96.4% | -0.4% | 279 tok/s |
+  | NVFP4 MLP | 0.104 | 81.5% | +0.3% | 391 tok/s |
+  | NVFP4 MLP + head | 0.114 | 80.4% | -0.7% | 416 tok/s |
+  | Liquid's QAD Q4_0 GGUF, every projection 4-bit (as Q8_0 blocks, exact) | 0.141 | 78.8% | +0.6% | |
+  | Liquid's Q8_0 GGUF (as a pack) | 0.00332 | 96.7% | -0.4% | |
 
-  The NVFP4 scales are plain round-to-nearest. Their quality cost is open.
+  llama.cpp b12004 on Liquid's Q8_0 GGUF scores KLD 0.0032 (same top-1 96.5%) on the same base.
+
+  The NVFP4 MLP is plain round-to-nearest. Liquid's own NVFP4 checkpoint (NVIDIA Model Optimizer, MLP only) is too: its
+  MLP weights are as far from BF16 as ours (relative error 0.095 on every tensor checked), and it adds 4-bit activations.
+  Its GGUF needs llama.cpp b12088 or newer (b12004 gives KLD 7.1, NaN on the CPU). Liquid's quantization-aware distilled
+  Q4_0 is further from BF16 than the NVFP4 MLP pack. Liquid publishes no NVFP4 quality numbers.
 - **Image embeddings** against the reference on a 512 x 384 picture:
   - mean cosine similarity 0.99991, relative L2 1.1% (bf16 activations);
   - on a 512 x 512 photo, 0.9998.
