@@ -22,8 +22,10 @@ int main(int argc, char** argv) {
 
     // ---- attn_qk_prepare: q/k norm, partial rope with M-RoPE axes, cache write; unscaled, then under YaRN x2 past the
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin
-    // times 0.1 ln(factor) + 1), the angle rounded as the kernel takes it (fp32 position times fp32 frequency)
-    for (const bool yarn : {false, true}) {
+    // times 0.1 ln(factor) + 1), the angle rounded as the kernel takes it (fp32 position times fp32 frequency); then a
+    // zero-tail partial rotary (RopeSpec::angles, LFM3's: pairs from `angles` on keep frequency 0, unturned)
+    for (const int mode : {0, 1, 2}) {
+        const bool yarn = mode == 1, tail = mode == 2;
         const int T = 3;
         std::vector<float> qf((size_t) T * NH * 2 * HD), k((size_t) T * NKV * HD), v(k.size()), qn(HD), kn(HD);
         for (auto& x : qf) x = nd(rng);
@@ -36,11 +38,12 @@ int main(int argc, char** argv) {
         basalt::kernels::RopeSpec rope;
         rope.rot = ROT;
         rope.theta = 1e7f;
+        if (tail) rope.angles = ROT / 4 + 3;
         for (int i = 0; i < ROT / 2; ++i) rope.axis[i] = (int8_t) (i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : 0);
         const double factor = 2.0, orig = 262144.0, base = 1e7;
         std::vector<double> inv_freq(ROT / 2);
         double mscale = 1.0;
-        for (int i = 0; i < ROT / 2; ++i) inv_freq[(size_t) i] = std::pow(base, -2.0 * i / ROT);
+        for (int i = 0; i < ROT / 2; ++i) inv_freq[(size_t) i] = tail && i >= rope.angles ? 0.0 : std::pow(base, -2.0 * i / ROT);
         if (yarn) {
             rope.scaling.type = basalt::kernels::RopeScalingType::YaRN;
             rope.scaling.factor = factor;
@@ -99,7 +102,7 @@ int main(int argc, char** argv) {
                     else ek.add(h2f(kc[(((size_t) cell0 + t) * NKV + (j - NH)) * HD + i]), r[(size_t) i]);
                 }
             }
-        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : "",
+        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : tail ? " (zero-tail partial rotary)" : "",
                     eq.abs, eq.rel, ek.abs, ek.rel);
         if (eq.abs > 1e-3 || ek.rel > 2e-3) ++fails;
     }

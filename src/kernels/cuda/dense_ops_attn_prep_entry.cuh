@@ -27,8 +27,14 @@ namespace {
 RopeSpec rope_tables(const RopeSpec& rope) {
     RopeSpec r = rope;
     const RopeScaling& sc = rope.scaling;
+    // a zero-tail partial rotary: pairs from `angles` on keep frequency 0
+    const auto tail = [&] {
+        if (rope.angles > 0)
+            for (int i = rope.angles; i < rope.rot / 2; ++i) r.inv_freq[i] = 0.0f;
+    };
     if (sc.type == RopeScalingType::None) {
         for (int i = 0; i < rope.rot / 2; ++i) r.inv_freq[i] = (float) std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+        tail();
         return r;
     }
     const double fs = sc.freq_scale();
@@ -40,6 +46,7 @@ RopeSpec rope_tables(const RopeSpec& rope) {
         r.inv_freq[i] = (float) (fs * extrap * (1.0 - mix) + extrap * mix);
     }
     r.mscale = (float) sc.mscale();
+    tail();
     return r;
 }
 }  // namespace
