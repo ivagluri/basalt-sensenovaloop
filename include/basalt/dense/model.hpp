@@ -148,6 +148,9 @@ struct Geometry {
     int window_of(int il) const { return windows.empty() ? 0 : windows[(size_t) il]; }
     /// A ShortConv layer's kernel taps; it keeps the last conv_taps - 1 inputs of every channel as its history.
     int conv_taps = 0;
+    /// An image's merged rows take M-RoPE grid positions (t, row, column) and the text after it resumes past the grid;
+    /// false: one position a row, as text.
+    bool grid_positions = true;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
@@ -219,6 +222,7 @@ struct Options {
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
+    std::string projector = "qwen3vl_merger";   ///< its clip.projector_type
     std::string arch;                   ///< the architecture name, for messages
 };
 
