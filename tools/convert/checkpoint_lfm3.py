@@ -19,7 +19,8 @@ adds:
                    shortconv.l_cache
   tokenizer        byte-level BPE with ignore_merges, the lfm2 split (the glm4 split's rules with (?i:...) contractions)
 
-The vision tower and projector are left out (a text pack). Needs numpy.
+The vision tower and projector go to vision/mmproj as a clip GGUF of projector type lfm3_vl (see mmproj below), the text
+model's metadata to vision/text_vocab. Needs numpy.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ import numpy as np
 import checkpoint as C
 import checkpoint_qwen35 as Q
 import model_sections as S
+from gguf_writer import GGUFWriter  # noqa: E402
 
 ARCH = "lfm3"
 # tokenizer.json's Split (llama.cpp's LLAMA_VOCAB_PRE_TYPE_LFM2): the engine's lfm2 pre-tokenizer
@@ -201,7 +203,119 @@ class Lfm3Plan(Q.Plan):
         return kv
 
     def vision(self, job, tmp: pathlib.Path, name: str, kv: dict) -> dict:
-        return {}
+        """The LFM3 vision tower as vision/mmproj, the text vocabulary beside it; the `meta` entries."""
+        mp = tmp / "mmproj.gguf"
+        mmproj(self.ck, mp, name)
+        job.file("vision/mmproj", mp)
+        tv = tmp / "text_vocab.gguf"
+        Q.text_vocab(kv, tv)
+        job.file("vision/text_vocab", tv)
+        return {"vision": {"projector": PROJECTOR, "source": "the checkpoint's BF16 vision tower"}}
+
+
+PROJECTOR = "lfm3_vl"
+# vision tower tensor (after `model.vision_tower.layers.N.`) -> (clip name, type); a block holds the conv or the attention ones
+VISION_BLOCK = {
+    "operator_norm.weight": ("ln1.weight", "F32"), "ffn_norm.weight": ("ln2.weight", "F32"),
+    "conv.in_proj.weight": ("conv_in.weight", "BF16"), "conv.out_proj.weight": ("conv_out.weight", "BF16"),
+    "self_attn.q_proj.weight": ("attn_q.weight", "BF16"), "self_attn.k_proj.weight": ("attn_k.weight", "BF16"),
+    "self_attn.v_proj.weight": ("attn_v.weight", "BF16"), "self_attn.out_proj.weight": ("attn_out.weight", "BF16"),
+    "self_attn.q_layernorm.weight": ("attn_q_norm.weight", "F32"), "self_attn.k_layernorm.weight": ("attn_k_norm.weight", "F32"),
+    "feed_forward.w1.weight": ("ffn_gate.weight", "BF16"), "feed_forward.w3.weight": ("ffn_up.weight", "BF16"),
+    "feed_forward.w2.weight": ("ffn_down.weight", "BF16"),
+}
+VISION_GLOBAL = {
+    "model.vision_tower.embedding_norm.weight": ("v.embd_norm.weight", "F32"),
+    "model.multi_modal_projector.layer_norm.weight": ("mm.ln.weight", "F32"),
+    "model.multi_modal_projector.layer_norm.bias": ("mm.ln.bias", "F32"),
+    "model.multi_modal_projector.linear_1.weight": ("mm.1.weight", "BF16"),
+    "model.multi_modal_projector.linear_1.bias": ("mm.1.bias", "F32"),
+    "model.multi_modal_projector.linear_2.weight": ("mm.2.weight", "BF16"),
+    "model.multi_modal_projector.linear_2.bias": ("mm.2.bias", "F32"),
+}
+
+
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
+    """The LFM3 vision tower as a clip GGUF (projector lfm3_vl), the engine's own layout:
+
+      v.patch_embd.weight     [E][3 * 2 * 16 * 16] F32, a row's values as the processor flattens a patch (channel,
+                              temporal tap, row, column)
+      v.embd_norm.weight      the RMS norm after the patch product
+      v.blk.N.ln1 / ln2       the RMS norms before the mixer and the MLP
+      v.blk.N.conv_in / conv_dw / conv_out
+                              a conv layer: in_proj [3E][E] (input gate, output gate, input), the depthwise 3 x 3 kernel
+                              [E][9] F32, out_proj; out(C * conv3x3(B * x)) over the patch grid in raster order
+      v.blk.N.attn_q / k / v / out, attn_q_norm / attn_k_norm
+                              an attention layer: grouped queries (k and v have fewer rows), q and k RMS-normed per head
+                              and turned by the axial 2D rotary; bidirectional
+      v.blk.N.ffn_gate / up / down
+                              silu(gate) * up, down
+      mm.ln (weight, bias), mm.1, mm.2
+                              the projector: a LayerNorm (eps 1e-6) per patch, a merge block's 4 rows into one, linear_1
+                              + bias, erf GELU, linear_2 + bias
+    """
+    vc = ck.config["vision_config"]
+    cfg = ck.config
+    if vc.get("model_type") != "lfm3_vl_vision" or int(vc.get("temporal_patch_size", 2)) != 2 \
+            or int(vc.get("conv_kernel_size", 3)) != 3 or vc.get("rope_parameters", {}).get("rope_type") != "axial":
+        raise S.ConvertError("config.json: the vision tower is not LFM3-VL's (axial rope, 3 x 3 convs, two temporal taps)")
+    if cfg.get("projector_hidden_act") != "gelu" or not cfg.get("projector_bias", False) \
+            or float(cfg.get("projector_layer_norm_eps", 1e-6)) != 1e-6:
+        raise S.ConvertError("config.json: a projector other than LFM3-VL's (erf GELU, biases, LayerNorm eps 1e-6)")
+    pp = json.loads((ck.dir / "processor_config.json").read_text(encoding="utf-8")).get("image_processor", {})
+    if int(pp.get("patch_size", 16)) != 16 or int(pp.get("merge_size", 2)) != 2:
+        raise S.ConvertError("processor_config.json: patches other than 16 pixels in 2 x 2 merge blocks")
+    E, L = int(vc["hidden_size"]), int(vc["num_hidden_layers"])
+    types = list(vc["layer_types"])
+    if len(types) != L or any(t not in ("conv", "full_attention") for t in types):
+        raise S.ConvertError("config.json: vision layer_types other than conv and full_attention")
+    w = GGUFWriter()
+    for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
+                    ("general.name", name + " (mmproj)", "string"), ("clip.has_vision_encoder", True, "bool"),
+                    ("clip.projector_type", PROJECTOR, "string"),
+                    ("clip.vision.projection_dim", int(ck.text["hidden_size"]), "u32"),
+                    ("clip.vision.image_size", 512, "u32"),   # unused
+                    ("clip.vision.patch_size", int(vc["patch_size"]), "u32"),
+                    ("clip.vision.embedding_length", E, "u32"),
+                    ("clip.vision.feed_forward_length", int(vc["intermediate_size"]), "u32"),
+                    ("clip.vision.block_count", L, "u32"),
+                    ("clip.vision.attention.head_count", int(vc["num_attention_heads"]), "u32"),
+                    ("clip.vision.attention.head_count_kv", int(vc["num_key_value_heads"]), "u32"),
+                    ("clip.vision.attention.layer_norm_epsilon", C.f32(vc["norm_eps"]), "f32"),
+                    ("clip.vision.rope.freq_base", C.f32(vc["rope_parameters"]["rope_theta"]), "f32"),
+                    ("clip.vision.spatial_merge_size", int(vc["spatial_merge_size"]), "u32"),
+                    ("clip.vision.projector.hidden_size", int(cfg["projector_hidden_size"]), "u32")):
+        w.add(k, v, t)
+    w.add("clip.vision.image_mean", [float(x) for x in pp.get("image_mean", [0.5] * 3)], "array:f32")
+    w.add("clip.vision.image_std", [float(x) for x in pp.get("image_std", [0.5] * 3)], "array:f32")
+    w.add("clip.vision.is_attention_layer", [t != "conv" for t in types], "array:bool")
+
+    def put(gname, x, ty):
+        if ty == "BF16":
+            u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16
+            w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
+        else:
+            a = np.ascontiguousarray(x, dtype="<f4")
+            w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
+
+    pw = ck.values("model.vision_tower.patchifier.weight")
+    if pw.shape != (E, 3 * 2 * 16 * 16):
+        raise S.ConvertError(f"the patch product has shape {list(pw.shape)}")
+    put("v.patch_embd.weight", pw, "F32")
+    for k, (g, ty) in VISION_GLOBAL.items():
+        put(g, ck.values(k), ty)
+    for l, kind in enumerate(types):
+        p = f"model.vision_tower.layers.{l}."
+        for k, (g, ty) in VISION_BLOCK.items():
+            if k.startswith("conv." if kind != "conv" else "self_attn."):
+                continue
+            put(f"v.blk.{l}.{g}", ck.values(p + k), ty)
+        if kind == "conv":
+            dw = ck.values(p + "conv.spatial_conv.weight")
+            if dw.shape != (E, 1, 3, 3):
+                raise S.ConvertError(f"{p}conv.spatial_conv.weight has shape {list(dw.shape)}")
+            put(f"v.blk.{l}.conv_dw.weight", dw.reshape(E, 9), "F32")
+    w.write(out)
 
 
 def build(a, Job, fingerprint, die) -> None:
