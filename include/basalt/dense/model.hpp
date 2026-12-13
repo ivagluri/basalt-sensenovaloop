@@ -1,5 +1,6 @@
-// include/basalt/dense/model.hpp - a dense decoder of hybrid layers: each layer a token mixer (gated delta-net or
-// gated grouped-query attention) and a dense SwiGLU FFN, with offset RMS norms, an fp32 residual and an untied head.
+// include/basalt/dense/model.hpp - a dense decoder of hybrid layers: each layer a token mixer (gated delta-net, gated
+// grouped-query attention over the whole context or a sliding window, or a gated short convolution) and a dense SwiGLU
+// FFN, with RMS norms (offsets folded) before each sublayer and optionally after it, an fp32 residual and its own head.
 //
 // Shared code: a model folder reads its pack into `Geometry` and `Weights` (device pointers it owns) and gets
 // sessions from `make_session`, which the shared session engine serves (parallel slots, conversation cache,
@@ -36,7 +37,7 @@ constexpr int window_rows(int sessions) {
            kernels::wgemm::kRows;
 }
 
-enum class Mixer { Gdn, Attention };
+enum class Mixer { Gdn, Attention, ShortConv };
 
 /// One projection: `rows` outputs of `cols` inputs, ggml blocks of `type` (Q8_0 8, NVFP4 40, F8_E4M3 44: one E4M3 code
 /// per value, rows of `cols` bytes) on the device; `scale` an NVFP4 or F8 matrix's fp32 tensor scale (device), null for 1.
@@ -61,6 +62,10 @@ struct Layer {
     // attention: q gives [query | gate] per head
     Linear q, k, v, o;
     const float *q_norm = nullptr, *k_norm = nullptr;
+    // gated short convolution (Mixer::ShortConv): qkv the input projection [3 n_embd][n_embd] giving B, C, x; conv the
+    // depthwise causal kernel [n_embd][Geometry::conv_taps] (fp32); out the output projection: out(C * conv(B * x))
+    /// Sandwich norms: the mixer's and the FFN's output RMS-normed before it joins the residual (null: added as it is).
+    const float *post_mixer_norm = nullptr, *post_ffn_norm = nullptr;
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
     /// Two-stream hyper-connections (mHC) around the layer's mixer and FFN, null without: per sublayer an fp32 router
@@ -134,6 +139,14 @@ struct Geometry {
     int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
+    /// The sliding-window attention layers' rotary (a layer whose `windows` entry is non-zero); the others take `rope`.
+    kernels::RopeSpec rope_window;
+    /// Per layer visit: an attention layer's sliding window, the positions each row attends back to itself included
+    /// (0: the whole context).  Empty: none.
+    std::vector<int> windows;
+    int window_of(int il) const { return windows.empty() ? 0 : windows[(size_t) il]; }
+    /// A ShortConv layer's kernel taps; it keeps the last conv_taps - 1 inputs of every channel as its history.
+    int conv_taps = 0;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
@@ -153,6 +166,9 @@ struct Geometry {
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
     int attn_layers() const;
+    int short_conv_layers() const;
+    /// Attention runs on the windowed kernels (gqa_window_attn_segs): heads other than 256 wide, or sliding windows.
+    bool attn_windowed() const;
     int conv_channels() const { return 2 * gdn_k_heads * gdn_state + gdn_v_heads * gdn_state; }
     int value_width() const { return gdn_v_heads * gdn_state; }
     /// Empty when the shared kernels take this geometry, else why not.

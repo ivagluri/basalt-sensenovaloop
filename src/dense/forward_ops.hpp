@@ -9,6 +9,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/short_conv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -367,6 +368,67 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
+// ---- sandwich norms, short convolutions and windowed attention (decode windows)
+
+// a sublayer's output projection of the window's readied rows yq into the residual: added as it is, or with `post` (a
+// sandwich norm) RMS-normed first
+static inline void win_out(Model& m, const Linear& l, const void* yq, const float* post, int T, cudaStream_t s) {
+    WindowScratch& b = m.ws;
+    if (!post) {
+        prod_add(m, l, yq, b.x, T, s);
+        return;
+    }
+    prod(m, l, yq, b.tmp, T, s);
+    kernels::norm_add_rows(b.tmp, post, m.g.eps, b.x, T, (int) l.rows, s);
+}
+
+// a short convolution's layer (Mixer::ShortConv): its history in st.conv (index ci) runs on in place
+static inline void win_conv(Model& m, SessionState& st, const Layer& L, int ci, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd;
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
+    prod(m, L.qkv, xq, b.cv, T, s);
+    kernels::short_conv(b.cv, T, H, g.conv_taps, L.conv, st.conv + (size_t) ci * st.conv_floats, b.cvo, s);
+    win_out(m, L.out, wact(m, b.cvo, L.out.type, H, T, s), L.post_mixer_norm, T, s);
+}
+
+// one segment of windowed attention: rows at positions pos0 + t (t < T), each attending causally back over its window
+// (the whole context for 0); `pos_dev` the position read from the device in a captured window
+static inline kernels::GqaWindowSeg window_seg(const Model& m, int il, uint16_t* kc, uint16_t* vc, kernels::KvInt8 q8,
+                                               int64_t pos0, int T, const int32_t* pos_dev) {
+    kernels::GqaWindowSeg sg;
+    const int w = m.g.window_of(il);
+    sg.k_cache = kc;
+    sg.v_cache = vc;
+    sg.pos0 = pos0;
+    sg.T = T;
+    sg.hi = pos0 + T;
+    sg.window = w > 0 ? w : m.o.max_context;
+    sg.cap = m.o.max_context;
+    sg.causal = true;
+    sg.q8 = q8;
+    sg.pos_dev = pos_dev;
+    return sg;
+}
+
+// attention on the windowed kernels (Geometry::attn_windowed): any head width they take, a layer's sliding window
+static inline void win_attn_windowed(Model& m, const Layer& L, int il, uint16_t* kc, uint16_t* vc, int T, int64_t pos,
+                                     cudaStream_t s, kernels::KvInt8 q8) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd, hd = g.head_dim;
+    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
+    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
+    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
+                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, b.pos0, q8);
+    const kernels::GqaWindowSeg sg = window_seg(m, il, kc, vc, q8, pos, T, b.pos0);
+    kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, hd, &sg, 1, b.attn, m.o.max_context, b.ao, s);
+    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
+    win_out(m, L.o, wact(m, b.ag, L.o.type, (int64_t) g.n_head * hd, T, s), L.post_mixer_norm, T, s);
+}
+
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
@@ -443,6 +505,12 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
+    if (L.post_ffn_norm) {   // a sandwich norm on the output: h, then down into rows normed and added
+        const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
+        prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, s);
+        win_out(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), L.post_ffn_norm, T, s);
+        return;
+    }
     if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
         const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
         cudaEventRecord(m.ffn_fork, s);
@@ -693,10 +761,74 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
 }
 
 
+// ---- sandwich norms, short convolutions and windowed attention (prompt chunks)
+
+// the chunk's output projection of rows a [T][cols] into the residual, with `post` (a sandwich norm) RMS-normed first
+static inline void chunk_out(Model& m, const Linear& l, const float* a, int64_t cols, const float* post, int T, cudaStream_t s) {
+    if (!post) {
+        chunk_residual(m, l, a, cols, T, s);
+        return;
+    }
+    ChunkScratch& b = m.cs;
+    chunk_act(m, a, l.type, cols, T, s);
+    gemm(m, l, b.tmp, T, s);
+    if (const float* sc = post_scale(l)) kernels::scale_values(b.tmp, sc, (int64_t) T * l.rows, s);
+    kernels::norm_add_rows(b.tmp, post, m.g.eps, residual(b), T, (int) l.rows, s);
+}
+
+static inline void chunk_conv(Model& m, SessionState& st, const Layer& L, int ci, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd;
+    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    chunk_act(m, b.xn, L.qkv.type, H, T, s);
+    gemm(m, L.qkv, b.cv, T, s);
+    if (const float* sc = post_scale(L.qkv)) kernels::scale_values(b.cv, sc, (int64_t) T * L.qkv.rows, s);
+    kernels::short_conv(b.cv, T, H, g.conv_taps, L.conv, st.conv + (size_t) ci * st.conv_floats, b.cvo, s);
+    chunk_out(m, L.out, b.cvo, H, L.post_mixer_norm, T, s);
+}
+
+static inline void chunk_attn_windowed(Model& m, const Layer& L, int il, uint16_t* kc, uint16_t* vc, int T, int64_t pos,
+                                       cudaStream_t s, kernels::KvInt8 q8) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd, hd = g.head_dim, AQ = g.n_head * hd;
+    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    chunk_act(m, b.xn, L.q.type, H, T, s);
+    gemm(m, L.q, b.qfull, T, s);
+    if (L.k.type != L.q.type) chunk_act(m, b.xn, L.k.type, H, T, s);
+    gemm(m, L.k, b.k, T, s);
+    if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
+    gemm(m, L.v, b.v, T, s);
+    for (const Linear* l : {&L.q, &L.k, &L.v})
+        if (const float* sc = post_scale(*l))
+            kernels::scale_values(l == &L.q ? b.qfull : l == &L.k ? b.k : b.v, sc, (int64_t) T * l->rows, s);
+    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
+                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, nullptr, q8);
+    for (int r0 = 0; r0 < T; r0 += kernels::kGqaMaxWindow) {   // the kernels take kGqaMaxWindow rows a call
+        const int n = std::min(T - r0, kernels::kGqaMaxWindow);
+        const kernels::GqaWindowSeg sg = window_seg(m, il, kc, vc, q8, pos + r0, n, nullptr);
+        kernels::gqa_window_attn_segs(b.qo + (size_t) r0 * AQ, g.n_head, g.n_kv, hd, &sg, 1, b.wattn, m.o.max_context,
+                                      b.ao + (size_t) r0 * AQ, s);
+    }
+    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
+    chunk_out(m, L.o, b.ag, AQ, L.post_mixer_norm, T, s);
+}
+
 static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
+    if (L.post_ffn_norm) {   // a sandwich norm on the output: gate and up, SwiGLU, then down into rows normed and added
+        kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+        chunk_act(m, b.xn, L.gate.type, H, T, s);
+        gemm(m, L.gate, b.g, T, s);
+        if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
+        gemm(m, L.up, b.u, T, s);
+        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
+        chunk_out(m, L.down, b.h, g.n_ff, L.post_ffn_norm, T, s);
+        return;
+    }
     if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
         kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
         chunk_act(m, b.xn, L.gate.type, H, T, s);

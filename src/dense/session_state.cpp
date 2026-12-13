@@ -16,6 +16,7 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     }
     s.regions.clear();
     if (const size_t n = (size_t) m_.n_gdn * st_.gdn_floats * 4) s.regions.push_back({st_.gdn, n});
+    if (const size_t n = (size_t) m_.n_conv * st_.conv_floats * 4) s.regions.push_back({st_.conv, n});
     if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
     if (block_)
         for (size_t l = 0; l < st_.dk.size(); ++l) {

@@ -84,6 +84,7 @@ struct WindowScratch {
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float* attn = nullptr;                       // gqa_decode_attn's partial sums
+    float *cv = nullptr, *cvo = nullptr;          // a short convolution's input rows [rows][3 H] (B | C | x), output [rows][H]
     int32_t *tok = nullptr, *pos = nullptr;      // the window's tokens and [row][3] positions (device)
     float* cat = nullptr;                        // the drafter's [embedding | hidden] rows
     float *lp = nullptr, *lp_scratch = nullptr;  // the drafter's picks (row_logprobs rows) and their scratch
@@ -139,6 +140,8 @@ struct ChunkScratch {
     void* work = nullptr;
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
     float* attn_split = nullptr;                  // gqa_prompt_attn's key-split scratch (kAttnSplits splits)
+    float* wattn = nullptr;                       // windowed attention (Geometry::attn_windowed): its partial sums
+    float *cv = nullptr, *cvo = nullptr;          // a short convolution's input rows [T][3 H], output [T][H]
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float *hn = nullptr, *cat = nullptr;          // the drafter's history: main's normed rows, its input rows
     float* dacc = nullptr;                        // the block drafter's projected features of the chunk's rows
@@ -200,8 +203,8 @@ public:
     cudaEvent_t pre_in = nullptr, pre_out = nullptr;
     cudaEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
-    int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
-    std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
+    int n_gdn = 0, n_attn = 0, n_conv = 0;       // the GDN, attention and short-convolution layers among them
+    std::vector<int> gdn_index, attn_index, conv_index;   // per layer: its index among the card's layers of its kind (-1)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;
@@ -273,6 +276,10 @@ struct SessionState {
     bool alt_ready = false;
     bool state_written = false;                  // a batch window of one row wrote its state in place: the commit is the conv history's
     size_t gdn_floats = 0;                       // per layer
+    // per short-convolution layer: each channel's last conv_taps - 1 inputs [n_embd][conv_taps - 1], updated in place by
+    // every window and chunk (such a model drafts nothing, so every row it reads is kept)
+    float* conv = nullptr;
+    size_t conv_floats = 0;                      // per layer
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory
