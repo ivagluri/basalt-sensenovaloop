@@ -76,8 +76,8 @@ Both read cache and history addresses from the host, so a batch window is captur
 (`batch_key_per_seg`). `--diag-batch-check` passes bitwise at 4 and 16 conversations, the mixed-step check too.
 
 Drafting is refused (`--spec 0`). The KV cache is fp16 or int8 (`--kv nvfp4`, `k8v5` and `--kv-resident` are refused for
-the windowed layers). Keep fp16, the default: a prompt chunk reads an fp16 cache on the prompt kernel, but an int8 one on the
-window kernels, about two thirds the speed (20,344 against 29,971 t/s at 4,096 tokens).
+the windowed layers). A prompt chunk reads either on the prompt kernel (an int8 cache's tiles decoded to fp16 as they are
+staged), at about the same speed: 30,266 t/s int8 against 29,971 fp16 at 4,096 tokens, 17,936 against 19,757 at 65,536.
 
 Decode windows read the Q8_0 matrices and the head from copies in Q8 planes on the window gemm (`Options::decode_planes`,
 made at load), as the routed-expert models' dense matrices: about 1.5 GiB more VRAM, decode at about 330 rather than 275
@@ -99,12 +99,13 @@ loops on one token under 5.27's cache, so it cannot generate).
   |---|---|---|---|---|
   | Q8_0 | 0.00240 | 97.3% | -0.8% | 335 tok/s (512 tokens) |
   | Q8_0, before decode read Q8 planes | 0.00365 | 96.4% | -0.4% | 279 tok/s |
-  | NVFP4 MLP | 0.104 | 81.5% | +0.3% | 391 tok/s |
-  | NVFP4 MLP + head | 0.114 | 80.4% | -0.7% | 416 tok/s |
+  | NVFP4 MLP | 0.100 | 81.6% | -0.2% | 438 tok/s |
+  | NVFP4 MLP + head | 0.110 | 80.8% | -1.2% | 468 tok/s |
   | Liquid's QAD Q4_0 GGUF, every projection 4-bit (as Q8_0 blocks, exact) | 0.141 | 78.8% | +0.6% | |
   | Liquid's Q8_0 GGUF (as a pack) | 0.00332 | 96.7% | -0.4% | |
 
-  The NVFP4 and Liquid rows were measured before decode read Q8 planes.
+  The QAD and Liquid Q8_0 rows were measured before decode read Q8 planes (the NVFP4 packs then: KLD 0.104 and 0.114,
+  391 and 416 tok/s).
 
   llama.cpp b12004 on Liquid's Q8_0 GGUF scores KLD 0.0032 (same top-1 96.5%) on the same base.
 
@@ -123,10 +124,11 @@ loops on one token under 5.27's cache, so it cannot generate).
   | Prompt 65,536 | 19,757 t/s | 21,222 t/s | |
   | Decode | 325-332 tok/s (conv, struct, prose: 700 to 8,192 tokens each) | the same | 337 tok/s (tg128) |
 
-  llama-bench times the forward pass alone. A Basalt request also checkpoints the conversation for the next turn (the
-  prompt cache, on by default): it reads the prompt to its last turn boundary, saves the convolutions' state and the
-  cache to host memory, then reads the few tokens after it as a second chunk. At 512 tokens that is most of the request's
-  time; `--prompt-cache 0` leaves it out. The first request of a process also loads its kernels (about 37 ms).
+  llama-bench times the forward pass alone. basalt-bench's engine runs one slot, and a one-slot server first parks the
+  outgoing conversation in RAM so its next turn can resume (about 8 ms for a 536-token one); a server of two slots or more
+  does not (`--max-running 2`: pp512 25,524 t/s, every run). A request also takes a turn checkpoint (the prompt cache, on
+  by default): the prompt read to its last turn boundary, the convolutions' state saved, then the few tokens after it as
+  a second chunk, about 3 ms at 512 tokens; `--prompt-cache 0` leaves both out.
 
   Before the performance pass: prompt 13,400 / 19,505 / 16,336 / 10,234 t/s and decode 270-275 tok/s (int8 cache, one
   cold run). The pass:
