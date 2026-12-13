@@ -110,7 +110,7 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
 size_t Session::running_bytes() const {
     size_t ng = (size_t) m_.n_gdn;
     for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
-    return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
+    return kHeadBytes + ng * st_.gdn_floats * 4 + (size_t) m_.n_conv * st_.conv_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
            (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
 }
 

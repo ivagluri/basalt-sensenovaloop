@@ -42,6 +42,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
+    st.conv_floats = g.short_conv_layers() > 0 ? (size_t) g.n_embd * (g.conv_taps - 1) : 0;
+    if (m.n_conv) st.conv = st.arena.take<float>((size_t) m.n_conv * st.conv_floats);
     const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
     // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
     const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
@@ -156,13 +158,14 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.picks = st.arena.take<int32_t>(kWindow);
     }
     st.n_keep = st.arena.take<int32_t>(4);
-    if (!st.n_keep || (ng && !st.gdn) || (!st.kc.empty() && !m.o.kv_quantized() && !st.vc.back())) {
+    if (!st.n_keep || (ng && !st.gdn) || (m.n_conv && !st.conv) || (!st.kc.empty() && !m.o.kv_quantized() && !st.vc.back())) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }
     if (pooled) st.pooled.set_unmapped(kSessionGraphs);   // a running slot's graphs: counted in the pool beside its pages
     // (a pooled region is cleared as it is mapped)
-    if (!pooled && ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
+    if (!pooled && ((ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) ||
+                    (m.n_conv && cudaMemsetAsync(st.conv, 0, (size_t) m.n_conv * st.conv_floats * 4, st.stream) != cudaSuccess))) {
         err = "clearing the recurrent state failed";
         return false;
     }

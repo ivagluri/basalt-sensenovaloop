@@ -453,8 +453,10 @@ Result Session::settle(int64_t pos, bool defer) {
         wide_ = false;
         st_.alt_ready = false;
         st_.state_written = false;
-        if (m_.n_gdn &&
-            cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
+        if ((m_.n_gdn &&
+             cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess) ||
+            (m_.n_conv &&
+             cudaMemsetAsync(st_.conv, 0, (size_t) m_.n_conv * st_.conv_floats * 4, st_.stream) != cudaSuccess))
             return fail("clearing the recurrent state failed");
         bool cleared = true;
         if (!each_later_card([&](Model& card, SessionState& ss, int dev) {

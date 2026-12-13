@@ -75,6 +75,10 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
 // Per-session output copies (dacc, hid, logits) run outside the graph in Session::batch_take.
 void batch_body(Model& m, const BatchSeg* segs, int S) {
     const Geometry& g = m.g;
+    if (m.n_conv > 0 || g.attn_windowed()) {   // such a model's adapter runs one slot: no batch window reaches here
+        basalt::log::error("basalt dense", "%s: batch windows of short convolutions or windowed attention are not built", m.o.arch.c_str());
+        std::abort();
+    }
     WindowScratch& b = m.ws;
     const cudaStream_t s = segs[0].st->stream;
     const int H = g.n_embd;

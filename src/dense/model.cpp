@@ -13,6 +13,7 @@
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/short_conv.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
@@ -72,6 +73,10 @@ Mixer Geometry::stored_kind(int p) const {
 
 int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Gdn); }
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
+int Geometry::short_conv_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::ShortConv); }
+bool Geometry::attn_windowed() const {
+    return attn_layers() > 0 && (head_dim != 256 || std::any_of(windows.begin(), windows.end(), [](int w) { return w > 0; }));
+}
 
 std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
@@ -92,9 +97,21 @@ std::string Geometry::check() const {
     if ((hc_streams || !physical.empty()) && moe_experts > 0) return "a loop or hyper-connections run on the dense FFN only";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
-        if (head_dim != 256) return "attention heads must be 256 wide";
+        if (head_dim != 256 && head_dim != 128) return "attention heads must be 128 or 256 wide";
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
+    }
+    if (!windows.empty()) {
+        if ((int) windows.size() != n_layers) return "the sliding windows do not cover the layers";
+        for (int il = 0; il < n_layers; ++il)
+            if (windows[(size_t) il] < 0 || (windows[(size_t) il] > 0 && kinds[(size_t) il] != Mixer::Attention))
+                return "a sliding window on a layer that is not attention";
+        if (attn_windowed() && (rope_window.rot <= 0 || rope_window.rot > head_dim || rope_window.rot % 2 || rope_window.rot / 2 > 64))
+            return "the sliding-window layers' rotary width is not supported";
+    }
+    if (short_conv_layers() > 0) {
+        if (conv_taps < 2 || conv_taps > kernels::kShortConvMaxTaps) return "a short convolution of 2-8 taps only";
+        if (hc_streams || !physical.empty() || moe_experts > 0) return "short convolutions run without loops, hyper-connections or experts";
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
         return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
@@ -144,6 +161,12 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
                                  {{H}, 1, F, wg::Epilogue::Add},             {{g.n_vocab}, 1, H, wg::Epilogue::Store},
                                  {{256}, 1, H, wg::Epilogue::Store},   // the block drafter's selector (its rank)
                                  {{kDraftVocab}, 1, H, wg::Epilogue::Store}};   // and its head's rows
+    if (g.short_conv_layers() > 0 || g.attn_windowed()) {   // the input projection; the outputs into rows for a sandwich norm
+        shapes.push_back({{3 * H}, 1, H, wg::Epilogue::Store});
+        shapes.push_back({{H}, 1, H, wg::Epilogue::Store});
+        shapes.push_back({{H}, 1, AQ, wg::Epilogue::Store});
+        shapes.push_back({{H}, 1, F, wg::Epilogue::Store});
+    }
     if (g.gdn_layers() > 0) {
         shapes.push_back({{C, VD}, 2, H, wg::Epilogue::Store});
         shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
@@ -185,10 +208,16 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     size_t wp, wt;
     wgemm_need(g, rows, wp, wt);
     const size_t hc = g.hc_streams ? W * 2 * H * 2 + W * kernels::kHc2Coef * 4 + 2 * 256 : 0;   // the streams, coefficients
-    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256 + hc;
+    const size_t cv = g.short_conv_layers() > 0 ? W * 4 * H * 4 + 2 * 256 : 0;   // a short convolution's rows in and out
+    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256 + hc + cv;
 }
 
-size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
+// windowed attention's partial sums for a prompt chunk's rows, at most kGqaMaxWindow at a time, over `max_context` cells
+size_t chunk_wattn_floats(const Geometry& g, int64_t max_context) {
+    return g.attn_windowed() ? kernels::gqa_decode_scratch_floats(max_context, kernels::kGqaMaxWindow, g.n_head, g.head_dim) : 0;
+}
+
+size_t chunk_bytes(const Geometry& g, size_t T, int64_t max_context) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
@@ -197,11 +226,13 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
-                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
+                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4 +
+                                              chunk_wattn_floats(g, max_context) * 4 + 256
                                         : 0;
+    const size_t conv = g.short_conv_layers() ? T * 4 * H * 4 + 2 * 256 : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     const size_t hc = g.hc_streams ? T * 2 * H * 2 + T * kernels::kHc2Coef * 4 + 2 * 256 : 0;   // the streams, coefficients
-    return keep + hc + std::max({gdn, attn, ffn}) + T * 4 * 6 + 32 * 256;
+    return keep + hc + std::max({gdn, attn, conv, ffn}) + T * 4 * 6 + 32 * 256;
 }
 
 }  // namespace
@@ -238,7 +269,7 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk, max_context) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -246,6 +277,7 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 }
 
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident) {
+    if (g.kinds[(size_t) il] == Mixer::ShortConv) return (uint64_t) g.n_embd * (g.conv_taps - 1) * 4 + 256;
     if (g.kinds[(size_t) il] == Mixer::Gdn) {
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
@@ -393,7 +425,7 @@ bool Model::ensure_chunk(std::string& err) {
     // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
     int rows = kChunk;
     for (;;) {
-        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows, o.max_context));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
@@ -453,6 +485,12 @@ bool Model::ensure_chunk(std::string& err) {
         b.ao = pre_arena.take<float>(T * AQ);
         b.ag = pre_arena.take<float>(T * AQ);
         b.attn_split = pre_arena.take<float>(kernels::gqa_prompt_split_floats((int64_t) T, gg.n_head, kAttnSplits));
+        if (gg.attn_windowed()) b.wattn = pre_arena.take<float>(chunk_wattn_floats(gg, o.max_context));
+        pre_arena.rewind(phase);
+    }
+    if (gg.short_conv_layers()) {
+        b.cv = pre_arena.take<float>(T * 3 * H);
+        b.cvo = pre_arena.take<float>(T * H);
         pre_arena.rewind(phase);
     }
     b.g = pre_arena.take<float>(T * gg.n_ff);
@@ -532,7 +570,7 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     const int rows = window_rows(o.sessions);
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
-    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g, kChunk, o.max_context));
     if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
@@ -556,7 +594,7 @@ uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); 
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -694,6 +732,15 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         const Mixer k = g.kinds[(size_t) il];
         m->gdn_index.push_back(here && k == Mixer::Gdn ? m->n_gdn++ : -1);
         m->attn_index.push_back(here && k == Mixer::Attention ? m->n_attn++ : -1);
+        m->conv_index.push_back(here && k == Mixer::ShortConv ? m->n_conv++ : -1);
+    }
+    if (g.attn_windowed() && (o.kv_fp4 || o.kv_k8v5 || resident_cells(o.max_context, o.kv_resident) < o.max_context)) {
+        err = o.arch + ": windowed attention keeps its cells fp16 or int8, every one on the card (no --kv nvfp4, k8v5 or --kv-resident)";
+        return nullptr;
+    }
+    if ((g.attn_windowed() || g.short_conv_layers() > 0) && o.drafter != Drafter::None) {
+        err = o.arch + ": a model with windowed attention or short convolutions drafts nothing (--spec 0)";
+        return nullptr;
     }
     if (o.vision) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
         m->mmproj = std::make_unique<vision::Mmproj>();
@@ -751,6 +798,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.u = a.take<float>(W * g.n_ff);
     b.h = a.take<float>(W * g.n_ff);
     if (g.attn_layers() > 0) b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, m->rows, g.n_head));
+    if (g.short_conv_layers() > 0) {
+        b.cv = a.take<float>(W * 3 * H);
+        b.cvo = a.take<float>(W * H);
+    }
     b.tok = a.take<int32_t>(W);
     b.pos = a.take<int32_t>(W * 3);
     b.cat = a.take<float>(W * 2 * H);

@@ -55,6 +55,15 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         const Layer& L = w.layers[(size_t) g.layer_of(il)];
         // a layer with hyper-connections runs whole: its streams close only at their last layer
         const bool unread = il == g.n_layers - 1 && !last_read && !L.hc.attn_w;
+        if (unread && (L.kind == Mixer::ShortConv || g.attn_windowed())) {   // the mixer alone: its state or cells
+            if (L.kind == Mixer::ShortConv) {
+                chunk_conv(m, st, L, m.conv_index[(size_t) il], T, s);
+            } else {
+                const int ai = m.attn_index[(size_t) il];
+                chunk_attn_windowed(m, L, il, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai]);
+            }
+            break;
+        }
         if (unread) {   // the cells alone (an attention layer; a GDN layer's state needs its whole mixer)
             if (L.kind == Mixer::Gdn) {
                 chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
@@ -67,6 +76,12 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         run_layer(m, L, residual(m.cs), m.cs.xs, m.cs.hcoef, T, s, [&] {
             if (L.kind == Mixer::Gdn) {
                 chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+            } else if (L.kind == Mixer::ShortConv) {
+                chunk_conv(m, st, L, m.conv_index[(size_t) il], T, s);
+            } else if (g.attn_windowed()) {
+                const int ai = m.attn_index[(size_t) il];
+                chunk_attn_windowed(m, L, il, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai]);
+                prefetch_from(il + 1);
             } else {
                 const int ai = m.attn_index[(size_t) il];
                 chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], false, st.far_kv[(size_t) ai]);
