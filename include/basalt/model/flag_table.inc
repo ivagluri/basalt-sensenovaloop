@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 bd66903e885ec144f33e805da288a5baf321381ff5adc6f8802ba96787388d2f
+// table sha256 b75b80995b8b4e00056859ec33e637c5ab4d893d301bcb9533f3373dc72886f4
 // models sha256 21d1312f6f6df9a3da3910270b8695577a877d461d1c2b8f322254e363ba3e82
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -50,7 +50,7 @@ BASALT_FLAG(diag_tier_vram, "--diag-tier-vram", Int, true, false, 0x0, 0x0, 0, "
 BASALT_FLAG(diag_tree_verify, "--diag-tree-verify", Switch, false, false, 0x1c, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dmtp_weights, "--dmtp-weights", Choice, false, false, 0x1, 0x0, 0, "bf16|nvfp4", "--dmtp-weights: bf16 or nvfp4", "basalt")
 BASALT_FLAG(draft_experts, "--draft-experts", Int, false, false, 0x102, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(draft_log, "--draft-log", String, false, false, 0x7df, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(draft_log, "--draft-log", String, false, false, 0x7ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(draft_vocab, "--draft-vocab", String, false, false, 0x80, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(drafter, "--drafter", Choice, false, false, 0x1, 0x0, 0, "mtp|dflash2|dmtp", "--drafter: mtp, dflash2 or dmtp", "basalt")
 BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
