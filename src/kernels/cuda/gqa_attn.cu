@@ -292,18 +292,15 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     check("gqa_prompt_attn");
 }
 
-void gqa_prompt_attn_window(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
-                            int head_dim, int64_t pos0, int64_t T, int64_t window, int64_t cs, float* out, void* stream) {
-    if (T <= 0) return;
-    if (head_dim != 128 || n_kv < 1 || n_head % n_kv || PROWS % (n_head / n_kv) || window < 1 || pos0 + T > INT32_MAX) {
-        basalt::log::error("basalt", "gqa_prompt_attn_window: head width 128, a KV group that divides %d rows, a window of a cell or more", PROWS);
-        std::exit(1);
-    }
+namespace {
+template <bool I8>
+void launch_prompt_window(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int64_t pos0,
+                          int64_t T, int64_t window, KvInt8 q8, float* out, cudaStream_t st) {
     using Smem = PromptSmemT<128>;
-    static std::atomic<bool> raised[64];
+    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_f16_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem)) !=
+        if (cudaFuncSetAttribute(prompt_f16_kernel<128, true, I8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem)) !=
             cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn_window: shared-memory opt-in failed");
             std::exit(1);
@@ -312,9 +309,23 @@ void gqa_prompt_attn_window(const float* q, const uint16_t* k_cache, const uint1
     }
     const int pb = PROWS / (n_head / n_kv);
     const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-    prompt_f16_kernel<128, true><<<grid, PNW * 32, sizeof(Smem), (cudaStream_t) stream>>>(
-        q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, KvFar{}, cs, window,
-        (float) (1.4426950408889634 / std::sqrt(128.0)));
+    prompt_f16_kernel<128, true, I8><<<grid, PNW * 32, sizeof(Smem), st>>>(
+        q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, KvFar{}, q8.cs, window,
+        (float) (1.4426950408889634 / std::sqrt(128.0)), q8);
+}
+}  // namespace
+
+void gqa_prompt_attn_window(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                            int head_dim, int64_t pos0, int64_t T, int64_t window, KvInt8 q8, float* out, void* stream) {
+    if (T <= 0) return;
+    if (head_dim != 128 || n_kv < 1 || n_head % n_kv || PROWS % (n_head / n_kv) || window < 1 || pos0 + T > INT32_MAX ||
+        q8.fp4 || q8.k8v5) {
+        basalt::log::error("basalt", "gqa_prompt_attn_window: head width 128, a KV group that divides %d rows, a window of a "
+                           "cell or more, an fp16 or int8 cache", PROWS);
+        std::exit(1);
+    }
+    if (q8.k) launch_prompt_window<true>(q, k_cache, v_cache, n_head, n_kv, pos0, T, window, q8, out, (cudaStream_t) stream);
+    else launch_prompt_window<false>(q, k_cache, v_cache, n_head, n_kv, pos0, T, window, q8, out, (cudaStream_t) stream);
     check("gqa_prompt_attn_window");
 }
 

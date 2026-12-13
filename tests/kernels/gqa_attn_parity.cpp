@@ -615,7 +615,9 @@ int main(int argc, char** argv) {
     }
     // gqa_prompt_attn_window (the prompt kernel at width 128, a sliding window or none) at 16 query heads over 4 KV heads:
     // a 700-row chunk at cell 300 of a 1,064-cell fp16 cache, against the window kernel in calls of kGqaMaxWindow rows, within
-    // fp16 rounding (the prompt kernel rounds q and the probabilities to fp16)
+    // fp16 rounding (the prompt kernel rounds q and the probabilities to fp16); then the cache in int8 (per 64 values: scale
+    // amax / 127 rounded to fp16, codes to nearest): the int8 launch bitwise the fp16 one on the decoded values (code x scale
+    // rounded to fp16, as the kernel decodes a tile)
     {
         constexpr int NH = 16, NKV = 4, HD = 128;
         const int64_t P0 = 300, full_cap = 1064;
@@ -649,7 +651,7 @@ int main(int argc, char** argv) {
                 basalt::kernels::gqa_window_attn_segs(dpq + (size_t) r0 * NH * HD, NH, NKV, HD, &sg, 1, pscr, pcells,
                                                       dpa + (size_t) r0 * NH * HD, nullptr);
             }
-            basalt::kernels::gqa_prompt_attn_window(dpq, full.dk, full.dv, NH, NKV, HD, P0, TP, win, 0, dpb, nullptr);
+            basalt::kernels::gqa_prompt_attn_window(dpq, full.dk, full.dv, NH, NKV, HD, P0, TP, win, {}, dpb, nullptr);
             cudaDeviceSynchronize();
             std::vector<float> wa(pq.size()), pb(pq.size());
             cudaMemcpy(wa.data(), dpa, wa.size() * 4, cudaMemcpyDeviceToHost);
@@ -660,6 +662,50 @@ int main(int argc, char** argv) {
                         (long long) P0, win == full_cap ? "no window" : "window 256", worst);
             if (!(worst <= 5e-3)) ++fails;
         }
+        // the int8 cache and its decoded fp16 copy
+        const size_t nv = hk.size(), ng = nv / 64;
+        std::vector<int8_t> ck(nv), cv(nv);
+        std::vector<uint16_t> sk(ng), sv(ng), dk(nv), dv(nv);
+        const auto quant = [&](const std::vector<uint16_t>& x, std::vector<int8_t>& c, std::vector<uint16_t>& sc, std::vector<uint16_t>& d) {
+            for (size_t gi = 0; gi < ng; ++gi) {
+                float amax = 0;
+                for (int j = 0; j < 64; ++j) amax = std::max(amax, std::fabs(basalt::kernels::f32_from_f16(x[gi * 64 + j])));
+                sc[gi] = basalt::kernels::f16_from_f32(amax / 127.0f);
+                const float s = basalt::kernels::f32_from_f16(sc[gi]);
+                for (int j = 0; j < 64; ++j) {
+                    const float v = basalt::kernels::f32_from_f16(x[gi * 64 + j]);
+                    const int code = s > 0 ? (int) std::lrint(std::min(127.0f, std::max(-127.0f, v / s))) : 0;
+                    c[gi * 64 + j] = (int8_t) code;
+                    d[gi * 64 + j] = basalt::kernels::f16_from_f32((float) code * s);
+                }
+            }
+        };
+        quant(hk, ck, sk, dk);
+        quant(hv, cv, sv, dv);
+        basalt::kernels::KvInt8 q8;
+        q8.k = dev<int8_t>(nv);
+        q8.v = dev<int8_t>(nv);
+        q8.ks = dev<uint16_t>(ng);
+        q8.vs = dev<uint16_t>(ng);
+        cudaMemcpy(q8.k, ck.data(), nv, cudaMemcpyHostToDevice);
+        cudaMemcpy(q8.v, cv.data(), nv, cudaMemcpyHostToDevice);
+        cudaMemcpy(q8.ks, sk.data(), ng * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(q8.vs, sv.data(), ng * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(full.dk, dk.data(), nv * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(full.dv, dv.data(), nv * 2, cudaMemcpyHostToDevice);
+        for (const int64_t win : {(int64_t) 256, full_cap}) {
+            basalt::kernels::gqa_prompt_attn_window(dpq, full.dk, full.dv, NH, NKV, HD, P0, TP, win, {}, dpa, nullptr);
+            basalt::kernels::gqa_prompt_attn_window(dpq, nullptr, nullptr, NH, NKV, HD, P0, TP, win, q8, dpb, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> fa(pq.size()), ia(pq.size());
+            cudaMemcpy(fa.data(), dpa, fa.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ia.data(), dpb, ia.size() * 4, cudaMemcpyDeviceToHost);
+            const bool same = std::memcmp(fa.data(), ia.data(), fa.size() * 4) == 0;
+            std::printf("gqa_prompt_attn_window int8, %s: bitwise the fp16 launch on the decoded cache: %s\n",
+                        win == full_cap ? "no window" : "window 256", same ? "yes" : "NO");
+            if (!same) ++fails;
+        }
+        cudaFree(q8.k); cudaFree(q8.v); cudaFree(q8.ks); cudaFree(q8.vs);
         cudaFree(dpq); cudaFree(dpa); cudaFree(dpb); cudaFree(pscr); cudaFree(full.dk); cudaFree(full.dv);
     }
 
