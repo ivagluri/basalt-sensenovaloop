@@ -172,7 +172,8 @@ class Lfm3PlanTest(unittest.TestCase):
         self.assertEqual(kv["general.architecture"], "lfm3")
         self.assertEqual(kv[A + "attention.head_count_kv"], [0, NKV, 0, NKV])
         self.assertEqual(kv[A + "attention.sliding_window_pattern"], [False, False, False, True])
-        self.assertEqual(kv[A + "rope.dimension_count"], HD)                 # every head dimension turned
+        self.assertEqual(kv[A + "rope.dimension_count"], HD)                 # every head dimension paired
+        self.assertEqual((kv[A + "rope.angles"], kv[A + "rope.angles_swa"]), (HD // 4, HD // 2))   # partial_rotary_factor 0.5 on full
         self.assertEqual((kv[A + "rope.freq_base"], kv[A + "rope.freq_base_swa"]), (1e6, 1e4))
         self.assertEqual(kv[A + "shortconv.l_cache"], LC)
         self.assertEqual(kv["tokenizer.ggml.pre"], "lfm2")

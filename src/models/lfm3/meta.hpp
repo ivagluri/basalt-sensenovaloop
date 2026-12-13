@@ -63,6 +63,13 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.rope.rot = o.rope_window.rot = (int) key_u(g, "rope.dimension_count");
     o.rope.theta = (float) key(g, "rope.freq_base")->num();
     o.rope_window.theta = (float) key(g, "rope.freq_base_swa")->num();
+    // the zero-tail partial rotary (partial_rotary_factor): the first `angles` pairs turn, at the whole head's progression
+    if (const MetaValue* a = key(g, "rope.angles")) o.rope.angles = (int) a->u;
+    if (const MetaValue* a = key(g, "rope.angles_swa")) o.rope_window.angles = (int) a->u;
+    if (o.rope.angles < 0 || o.rope.angles > o.rope.rot / 2 || o.rope_window.angles < 0 || o.rope_window.angles > o.rope_window.rot / 2) {
+        err = "lfm3.rope.angles(_swa) outside the rotary's pairs";
+        return o;
+    }
     const MetaValue* kv = key(g, "attention.head_count_kv");
     const MetaValue* swa = key(g, "attention.sliding_window_pattern");
     const int window = (int) key_u(g, "attention.sliding_window");

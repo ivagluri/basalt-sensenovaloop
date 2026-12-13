@@ -62,6 +62,8 @@ struct RopeSpec {
     int rot = 0;
     float theta = 0.0f;
     int8_t axis[128] = {};     // per rotated pair (up to rot = 256)
+    int angles = 0;            // pairs turned, from the first (0: all rot / 2); the rest keep frequency 0 (unturned), their
+                               // dims still paired as rot says (a zero-tail partial rotary: LFM3's full-attention layers)
     RopeScaling scaling;       // its freq_base is theta's
     float inv_freq[128] = {};  // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
     float mscale = 1.0f;       // likewise: the magnitude correction

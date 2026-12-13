@@ -11,7 +11,9 @@ adds:
   attention gate   one sigmoid gate per head (self_attn.gate_proj, [n_head][H]): attn_q is written as the dense stack's
                    [query | gate] per head, the head's gate row repeated over its head_dim rows, so sigmoid(gate) is the
                    head's gate on every value (attn_q has 2 n_head head_dim rows)
-  rotary           every head dimension rotated (as Liquid's GGUF and transformers' native lfm3 do), theta per kind
+  rotary           all head dimensions paired (d, d + head_dim / 2); a layer kind's partial_rotary_factor turns only the first
+                   factor * head_dim / 2 pairs, at the whole head's progression (rope.angles, rope.angles_swa: the checkpoint's
+                   modeling_lfm3.py and Liquid's GGUF; transformers' native lfm3 ignores the factor); theta per kind
   head             tied: output.weight is the embedding's rows, Q8_0 (--head nvfp4: NVFP4)
   MLP              Q8_0 from BF16; --mlp-nvfp4: NVFP4 (tensor scale amax / (6 x 448), UE4M3 per 16 values)
   keys             lfm3.* as Liquid's GGUF writes them (llama.cpp's lfm3): attention.head_count_kv per layer (0: a
@@ -188,6 +190,10 @@ class Lfm3Plan(Q.Plan):
             A + "attention.sliding_window": int(tc["sliding_window"]),
             A + "attention.sliding_window_pattern": [k == "sliding_attention" for k in kinds],
             A + "rope.dimension_count": hd,
+            # Liquid's zero-tail partial rotary (the checkpoint's own modeling_lfm3.py, and its GGUF's rope_freqs): the first
+            # partial_rotary_factor * head_dim / 2 pairs turn at the whole head's progression, the rest not at all
+            A + "rope.angles": int(float(rope["full_attention"].get("partial_rotary_factor", 1.0)) * hd) // 2,
+            A + "rope.angles_swa": int(float(rope["sliding_attention"].get("partial_rotary_factor", 1.0)) * hd) // 2,
             A + "rope.freq_base": C.f32(rope["full_attention"]["rope_theta"]),
             A + "rope.freq_base_swa": C.f32(rope["sliding_attention"]["rope_theta"]),
             A + "shortconv.l_cache": int(tc["conv_L_cache"]),
