@@ -1,0 +1,98 @@
+# LFM3-VL-2B
+
+LiquidAI's small vision-language model (`lfm3`), on the shared dense stack. It runs with the same command as any model:
+`basalt serve PACK` (`vision: dynamic` for images and video). It reads text, images and video on one card, with one
+conversation at a time. There is no published pack.
+
+## Pack
+
+Build it from the BF16 checkpoint ([LiquidAI/LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B)):
+
+```sh
+python3 tools/convert/convert.py --checkpoint LFM3-VL-2B --name "LFM3-VL-2B" --out LFM3-VL-2B-Q8_0.basalt
+```
+
+- Every projection is Q8_0 from BF16, the tied head included. `--mlp-nvfp4` makes the MLP NVFP4, and `--head nvfp4` does
+  the same for the head.
+- The per-head sigmoid gate (`gate_proj`, one row a head) is folded into `attn_q` as the dense stack's `[query | gate]`
+  rows: the head's gate row is repeated over its 128 rows.
+- The conv kernels are F32 `[H][7]`. Norms are F32 as stored (plain RMS norms, with no offset).
+- The vision tower and projector go to `vision/mmproj` as a clip GGUF of projector type `lfm3_vl`. Its matrices are BF16,
+  and its patch product, norms and conv kernels F32.
+- Sizes: Q8_0 2.63 GiB, of which the vision tower is 0.36 GiB. The token embedding (0.49 GiB) stays in page-locked RAM.
+
+## Architecture
+
+The code is in `src/models/lfm3`: the metadata and an adapter of its own. LFM3 has its own tokenizer, token names and tied
+head. The `qwen35` loader (`qwen35::Loaded`) loads it onto the dense stack (`src/dense`).
+
+- **Layers:** 24, hidden 2048, FFN 7680 (SwiGLU). There are three kinds:
+  - 13 gated short convolutions, `out(C * conv7(B * x))` (`Mixer::ShortConv`, `kernels::short_conv`), each keeping its last
+    6 inputs as state;
+  - 6 layers of full attention;
+  - 5 of attention over a 256-position sliding window.
+
+  The attention layers have 16 query heads and 4 KV heads of 128, with q/k RMS norms and a per-head sigmoid gate.
+- **Norms:** a sandwich around each sublayer: an input norm, and a norm on its output before the residual add
+  (`post_mixer_norm`, `post_ffn_norm`).
+- **Rope:** every head dimension is turned (as transformers' native `lfm3` and Liquid's GGUF do). θ is 1e6 on full layers
+  and 1e4 on windowed ones (`Geometry::rope_window`).
+- **Windowed attention:** the layers keep every cell, as the full layers do, and attend over the last 256 positions
+  (`Geometry::windows`). Ring buffers would save about 11 KiB a token per windowed layer; they are not built.
+- **Tokenizer:** byte-level BPE with ignore_merges and the `lfm2` split (glm4's rules with case-blind contractions). The
+  template opens with `<|startoftext|>`, which the dialect supplies as `bos_token`.
+- **Chat:** the Qwen dialect (ChatML turns, `<tool_call><function=...>` calls), with thinking on or off and no effort
+  levels (`serve/models/lfm3.py`).
+
+## Vision
+
+The tower is the encoder's gated-convolution tower (`src/vision/encoder_cuda.cu`, `gconv`), with its kernels in `src/vision/vision_kernels.cu` (`gconv_*`). The projector file's type is `lfm3_vl`.
+
+- **Input:** Qwen3-VL's preprocessing as is: smart resize to 32-pixel cells, mean and std 0.5, 16-pixel patches in 2 x 2
+  merge order, and a picture's two temporal taps summed.
+- **Tower:** 14 pre-norm layers at width 1024, each with a SwiGLU MLP (2560). There are two kinds:
+  - 8 gated depthwise 3 x 3 convolutions over the patch grid in raster order, with zero padding;
+  - 6 bidirectional attention layers: 16 query and 8 KV heads of 64, q/k RMS norms, and an axial 2D rotary (θ 1e6; patch
+    row on dims 0-15 and 32-47, column on 16-31 and 48-63).
+- **Projector:** a LayerNorm per patch, then each 2 x 2 block into one row, then linear + erf GELU + linear (4096, 4096,
+  2048).
+- **Positions:** an image's rows take one text position each, with no M-RoPE (`Geometry::grid_positions` false).
+- **Video:** groups of two frames, as Qwen3-VL's processor writes them: `<t seconds><|vision_start|>` + rows +
+  `<|vision_end|>`. It needs the FFmpeg libraries at run time.
+
+## Cards and slots
+
+It runs on one card. The server runs one conversation at a time: batch windows do not yet run the short convolution or the
+windowed attention. Drafting is refused (`--spec 0`). The KV cache is fp16 or int8 (`--kv nvfp4`, `k8v5` and
+`--kv-resident` are refused for the windowed layers).
+
+## Measurements
+
+These are 2026-12-13 runs of the `lfm3` branch on the 5060 Ti (180 W limit) and 5070 Ti (300 W limit). The references use transformers 5.27.1's native
+`lfm3_vl` in FP32 on the CPU. The checkpoint's own remote code, written for 5.21, loops on one token under 5.27.
+
+- **Greedy text (Q8_0):** 64 of 64 tokens on a code prompt and 48 of 48 after a 1,500-token prompt match the reference's
+  uncached forward. transformers' cached `generate()` drifts once a prompt passes the 256-position window, so use the
+  uncached forward as the reference.
+- **Quality:** on 20 chunks of wikitext against the BF16 reference (5070 Ti):
+
+  | Pack | KLD | Same top-1 | Decode, 256 tokens |
+  |---|---|---|---|
+  | Q8_0 | 0.00343 | 96.5% | 279 tok/s |
+  | NVFP4 MLP | 0.101 | 81.9% | 391 tok/s |
+  | NVFP4 MLP + head | 0.111 | 81.0% | 416 tok/s |
+
+  The NVFP4 scales are plain round-to-nearest. Their quality cost is open.
+- **Image embeddings** against the reference on a 512 x 384 picture:
+  - mean cosine similarity 0.99991, relative L2 1.1% (bf16 activations);
+  - on a 512 x 512 photo, 0.9998.
+- **Greedy image descriptions** match the reference word for word on the photos checked. Where they differ, it is at a
+  near-tie: a top-2 log-probability gap of 0.06 to 0.14.
+- **Photo test:** 76 images, a one-sentence description each, about 207 prompt and 23 answer tokens, 5070 Ti, Q8_0:
+
+  | Engine | One at a time | 16 at once |
+  |---|---|---|
+  | Basalt | 9.2 img/s | 9.4 img/s (one slot) |
+  | llama.cpp (b12004, Q8_0 + BF16 mmproj) | 8.2 img/s | 16.3 img/s |
+
+  The two engines agree on the first five words for 55 of 76 pictures.
