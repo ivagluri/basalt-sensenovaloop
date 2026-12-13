@@ -157,6 +157,11 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits);
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8 = {}, float* split_scratch = nullptr,
                      size_t split_floats = 0, KvFar far_kv = {});
+/// gqa_prompt_attn's fp16-cache kernel at head width 128 (`head_dim`; q and out [T][n_head][128], scale 1/sqrt(128)) with a
+/// sliding window: row t at pos0 + t sees cells (pos0 + t - window, pos0 + t] (a window of the whole context: causal
+/// attention). `cs`: the cells' byte stride (0: [cell][n_kv][128] end to end).
+void gqa_prompt_attn_window(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                            int head_dim, int64_t pos0, int64_t T, int64_t window, int64_t cs, float* out, void* stream);
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {});

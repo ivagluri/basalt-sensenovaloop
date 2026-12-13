@@ -4,7 +4,8 @@
 //
 // Checks: each kernel's max absolute and relative error to the reference (the int8 prompt kernel's narrow, split and
 // 8-warp launches; writes to and reads from int8 and NVFP4 caches); a decode row's output is bitwise the same
-// whatever the window width or the row's place in it; the prompt kernel's rows agree with decode's within fp16 rounding.
+// whatever the window width or the row's place in it; the prompt kernel's rows agree with decode's within fp16 rounding;
+// the prompt kernel at width 128 (gqa_prompt_attn_window), windowed and not, within fp16 rounding of the window kernel.
 // Exit 77 without a GPU.  Prints one line per check and a microbench line for the decode and prompt kernels.
 #include "gqa_attn_parity.hpp"
 
@@ -612,6 +613,56 @@ int main(int argc, char** argv) {
             cudaFree(bk); cudaFree(bv); cudaFree(bq); cudaFree(bo); cudaFree(b8.k); cudaFree(b8.v); cudaFree(b8.ks); cudaFree(b8.vs);
         }
     }
+    // gqa_prompt_attn_window (the prompt kernel at width 128, a sliding window or none) at 16 query heads over 4 KV heads:
+    // a 700-row chunk at cell 300 of a 1,064-cell fp16 cache, against the window kernel in calls of kGqaMaxWindow rows, within
+    // fp16 rounding (the prompt kernel rounds q and the probabilities to fp16)
+    {
+        constexpr int NH = 16, NKV = 4, HD = 128;
+        const int64_t P0 = 300, full_cap = 1064;
+        const int TP = 700;
+        std::vector<uint16_t> hk((size_t) full_cap * NKV * HD), hv(hk.size());
+        for (auto& x : hk) x = basalt::kernels::f16_from_f32(nd(rng));
+        for (auto& x : hv) x = basalt::kernels::f16_from_f32(nd(rng));
+        struct { uint16_t *dk, *dv; } full{dev<uint16_t>(hk.size()), dev<uint16_t>(hv.size())};
+        cudaMemcpy(full.dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(full.dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+        std::vector<float> pq((size_t) TP * NH * HD);
+        for (auto& x : pq) x = 2.0f * nd(rng);
+        float* dpq = dev<float>(pq.size());
+        float* dpa = dev<float>(pq.size());
+        float* dpb = dev<float>(pq.size());
+        cudaMemcpy(dpq, pq.data(), pq.size() * 4, cudaMemcpyHostToDevice);
+        const int64_t pcells = P0 + TP + 64;
+        float* pscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(pcells, basalt::kernels::kGqaMaxWindow, NH, HD));
+        for (const int64_t win : {(int64_t) 256, full_cap}) {
+            for (int r0 = 0; r0 < TP; r0 += basalt::kernels::kGqaMaxWindow) {
+                const int n = std::min(TP - r0, basalt::kernels::kGqaMaxWindow);
+                basalt::kernels::GqaWindowSeg sg;   // as the dense stack's window_seg sets it
+                sg.k_cache = full.dk;
+                sg.v_cache = full.dv;
+                sg.pos0 = P0 + r0;
+                sg.T = n;
+                sg.hi = P0 + r0 + n;
+                sg.window = win;
+                sg.cap = full_cap;
+                sg.causal = true;
+                basalt::kernels::gqa_window_attn_segs(dpq + (size_t) r0 * NH * HD, NH, NKV, HD, &sg, 1, pscr, pcells,
+                                                      dpa + (size_t) r0 * NH * HD, nullptr);
+            }
+            basalt::kernels::gqa_prompt_attn_window(dpq, full.dk, full.dv, NH, NKV, HD, P0, TP, win, 0, dpb, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> wa(pq.size()), pb(pq.size());
+            cudaMemcpy(wa.data(), dpa, wa.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(pb.data(), dpb, pb.size() * 4, cudaMemcpyDeviceToHost);
+            double worst = 0;
+            for (size_t i = 0; i < wa.size(); ++i) worst = std::max(worst, (double) std::fabs(wa[i] - pb[i]));
+            std::printf("gqa_prompt_attn_window: %d rows at cell %lld, %s: max abs %.3g against the window kernel\n", TP,
+                        (long long) P0, win == full_cap ? "no window" : "window 256", worst);
+            if (!(worst <= 5e-3)) ++fails;
+        }
+        cudaFree(dpq); cudaFree(dpa); cudaFree(dpb); cudaFree(pscr); cudaFree(full.dk); cudaFree(full.dv);
+    }
+
     nvfp4_to_int8_checks(fails, argc, argv);
     decode_frozen_checks(fails);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
