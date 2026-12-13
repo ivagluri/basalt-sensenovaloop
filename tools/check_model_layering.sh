@@ -28,7 +28,7 @@ fi
 for dir in src/models/*/; do
   name=$(basename "${dir}")
   case "${name}" in
-    sensenova_loop) own="(${name}|qwen35)" ;;
+    sensenova_loop|lfm3) own="(${name}|qwen35)" ;;
     *) own="${name}" ;;
   esac
   hits=$(grep -rnE '#[[:space:]]*include[[:space:]]*"models/' "${dir}" | grep -vE "\"models/${own}/" || true)

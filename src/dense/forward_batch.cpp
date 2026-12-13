@@ -1,6 +1,6 @@
 // src/dense/forward_batch.cpp - a batch window of the dense stack: several sessions' rows through the layers in one
 // forward, staged and launched as a graph.
-#include "forward_ops.hpp"
+#include "forward_ops_windowed.hpp"
 
 namespace basalt::dense {
 

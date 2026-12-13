@@ -240,6 +240,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     const bool looped = !g.physical.empty() || g.hc_streams;
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    if (variant_) o.decode_planes = variant_->decode_planes;
     if (looped && req.gpus.cards.size() > 1) {
         err = desc_.arch + ": one card only (it runs some layers more than once)";
         return false;
