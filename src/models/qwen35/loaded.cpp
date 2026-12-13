@@ -580,7 +580,18 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
     L.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
     L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
     if (!L.attn_norm || !L.ffn_norm) return false;
-    if (L.kind == dense::Mixer::Gdn) {
+    // sandwich norms, when the pack has them: the mixer's and the FFN's output normed before it joins the residual
+    if (tensors_.count(p + "post_mixer_norm.weight") || tensors_.count(p + "post_ffn_norm.weight")) {
+        L.post_mixer_norm = floats(gg, p + "post_mixer_norm.weight", H, err);
+        L.post_ffn_norm = floats(gg, p + "post_ffn_norm.weight", H, err);
+        if (!L.post_mixer_norm || !L.post_ffn_norm) return false;
+    }
+    if (L.kind == dense::Mixer::ShortConv) {   // in_proj (B | C | x) and out_proj in the GDN's slots, the kernel in conv
+        if (!linear(gg, p + "shortconv.in_proj", 3 * H, H, L.qkv, err) || !linear(gg, p + "shortconv.out_proj", H, H, L.out, err))
+            return false;
+        L.conv = floats(gg, p + "shortconv.conv.weight", (int64_t) H * g.conv_taps, err);
+        if (!L.conv) return false;
+    } else if (L.kind == dense::Mixer::Gdn) {
         if (!linear(gg, p + "attn_qkv", C, H, L.qkv, err) || !linear(gg, p + "attn_gate", VD, H, L.z, err) ||
             !linear(gg, p + "ssm_out", H, VD, L.out, err))
             return false;
