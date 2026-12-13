@@ -100,8 +100,8 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv = {});
-/// out[t][h][d] = attn[t][h][d] * sigmoid(q_full[t][h][hd + d])  (hd = 256).
-void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream);
+/// out[t][h][d] = attn[t][h][d] * sigmoid(q_full[t][h][hd + d]), heads hd wide.
+void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream, int hd = 256);
 /// attn_gate's rows rounded to E4M3 for the out projection: codes [T][n_head * 256], scales[T] = amax / 448 per token
 /// (prefill::fp8::quantize of attn_gate's output, bitwise).
 void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream);

@@ -1,0 +1,103 @@
+// src/kernels/cuda/short_conv.cu - see basalt/kernels/short_conv.hpp.
+#include "basalt/kernels/short_conv.hpp"
+
+#include "basalt/log.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstdlib>
+
+namespace basalt::kernels {
+namespace {
+
+void check(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+// channel c = blk * blockDim.x + thread: its T rows in order, its history in registers
+template <int TAPS>
+__device__ void short_conv_stage(int blk, const float* __restrict__ bcx, int64_t T, int H, const float* __restrict__ w,
+                                 float* __restrict__ hist, float* __restrict__ out) {
+    const int c = blk * (int) blockDim.x + (int) threadIdx.x;
+    if (c >= H) return;
+    float k[TAPS], win[TAPS - 1];
+#pragma unroll
+    for (int i = 0; i < TAPS; ++i) k[i] = w[(size_t) c * TAPS + i];
+#pragma unroll
+    for (int i = 0; i < TAPS - 1; ++i) win[i] = hist[(size_t) c * (TAPS - 1) + i];
+    for (int64_t t = 0; t < T; ++t) {
+        const float* r = bcx + (size_t) t * 3 * H;
+        const float u = r[c] * r[2 * H + c];
+        float y = k[TAPS - 1] * u;
+#pragma unroll
+        for (int i = 0; i < TAPS - 1; ++i) y += k[i] * win[i];
+        out[(size_t) t * H + c] = r[H + c] * y;
+#pragma unroll
+        for (int i = 0; i < TAPS - 2; ++i) win[i] = win[i + 1];
+        win[TAPS - 2] = u;
+    }
+#pragma unroll
+    for (int i = 0; i < TAPS - 1; ++i) hist[(size_t) c * (TAPS - 1) + i] = win[i];
+}
+
+template <int TAPS>
+__global__ void short_conv_kernel(const float* bcx, int64_t T, int H, const float* w, float* hist, float* out) {
+    short_conv_stage<TAPS>((int) blockIdx.x, bcx, T, H, w, hist, out);
+}
+
+// row `row`: its RMS over H values, then x += bf16 of the sum (a block of 256 threads per row)
+__device__ void norm_add_stage(int row, const float* __restrict__ y, const float* __restrict__ w, float eps,
+                               uint16_t* __restrict__ x, int H) {
+    __shared__ float part[32];
+    const float* yr = y + (size_t) row * H;
+    float ss = 0.0f;
+    for (int i = (int) threadIdx.x; i < H; i += (int) blockDim.x) ss += yr[i] * yr[i];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        ss = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if (threadIdx.x == 0) part[0] = ss;
+    }
+    __syncthreads();
+    const float r = rsqrtf(part[0] / (float) H + eps);
+    __nv_bfloat16* xr = reinterpret_cast<__nv_bfloat16*>(x) + (size_t) row * H;
+    for (int i = (int) threadIdx.x; i < H; i += (int) blockDim.x)
+        xr[i] = __float2bfloat16(__bfloat162float(xr[i]) + yr[i] * r * w[i]);
+}
+
+__global__ void norm_add_kernel(const float* y, const float* w, float eps, uint16_t* x, int H) {
+    norm_add_stage((int) blockIdx.x, y, w, eps, x, H);
+}
+
+}  // namespace
+
+void short_conv(const float* bcx, int64_t T, int H, int taps, const float* w, float* hist, float* out, void* stream) {
+    if (T <= 0) return;
+    const dim3 grid((unsigned) ((H + 127) / 128));
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (taps) {
+        case 3: short_conv_kernel<3><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
+        case 4: short_conv_kernel<4><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
+        case 7: short_conv_kernel<7><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
+        case 8: short_conv_kernel<8><<<grid, 128, 0, s>>>(bcx, T, H, w, hist, out); break;
+        default:
+            basalt::log::error("basalt", "short_conv: a kernel of %d taps (3, 4, 7 or 8)", taps);
+            std::exit(1);
+    }
+    check("short_conv");
+}
+
+void norm_add_rows(const float* y, const float* w, float eps, uint16_t* x, int64_t T, int H, void* stream) {
+    if (T <= 0) return;
+    norm_add_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(y, w, eps, x, H);
+    check("norm_add_rows");
+}
+
+}  // namespace basalt::kernels
