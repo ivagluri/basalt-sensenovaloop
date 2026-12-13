@@ -66,9 +66,17 @@ The tower is the encoder's gated-convolution tower (`src/vision/encoder_cuda.cu`
 
 ## Cards and slots
 
-It runs on one card. The server runs one conversation at a time: batch windows do not yet run the short convolution or the
-windowed attention. Drafting is refused (`--spec 0`). The KV cache is fp16 or int8 (`--kv nvfp4`, `k8v5` and
-`--kv-resident` are refused for the windowed layers).
+It runs on one card, with up to 64 conversations at once (`max-running`), their decode windows packed into batch windows:
+- the short convolutions run each conversation's rows on its own history, and each keeps a window's inputs in its own
+  buffer until the window's commit keeps the accepted rows (`kernels::short_conv_commit`);
+- the windowed attention prepares each conversation's q and k into its own cells, then runs every conversation in one
+  launch (`gqa_window_attn_segs`).
+
+Both read cache and history addresses from the host, so a batch window is captured as a graph per set of conversations
+(`batch_key_per_seg`). `--diag-batch-check` passes bitwise at 4 and 16 conversations, the mixed-step check too.
+
+Drafting is refused (`--spec 0`). The KV cache is fp16 or int8 (`--kv nvfp4`, `k8v5` and `--kv-resident` are refused for
+the windowed layers).
 
 ## Measurements
 
@@ -103,9 +111,11 @@ loops on one token under 5.27's cache, so it cannot generate).
   near-tie: a top-2 log-probability gap of 0.06 to 0.14.
 - **Photo test:** 76 images, a one-sentence description each, about 207 prompt and 23 answer tokens, 5070 Ti, Q8_0:
 
-  | Engine | One at a time | 16 at once |
-  |---|---|---|
-  | Basalt | 9.2 img/s | 9.4 img/s (one slot) |
-  | llama.cpp (b12004, Q8_0 + BF16 mmproj) | 8.2 img/s | 16.3 img/s |
+  | Engine | GPU | One at a time | 16 at once |
+  |---|---|---|---|
+  | Basalt, 16 slots | 5060 Ti | 5.8 img/s | 18.8 img/s |
+  | Basalt, one slot (before batch windows) | 5070 Ti | 9.2 img/s | 9.4 img/s |
+  | llama.cpp (b12004, Q8_0 + BF16 mmproj) | 5070 Ti | 8.2 img/s | 16.3 img/s |
 
-  The two engines agree on the first five words for 55 of 76 pictures.
+  With 16 slots, the 76 answers at 16 at once are the same as one at a time, word for word. The two engines agree on the
+  first five words for 55 of 76 pictures (before the rotary fix).
