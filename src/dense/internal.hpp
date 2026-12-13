@@ -273,10 +273,13 @@ struct SessionState {
     bool alt_ready = false;
     bool state_written = false;                  // a batch window of one row wrote its state in place: the commit is the conv history's
     size_t gdn_floats = 0;                       // per layer
-    // per short-convolution layer: each channel's last conv_taps - 1 inputs [n_embd][conv_taps - 1], updated in place by
-    // every window and chunk (such a model drafts nothing, so every row it reads is kept)
+    // per short-convolution layer: each channel's last conv_taps - 1 inputs [n_embd][conv_taps - 1]: a prompt chunk moves it
+    // in place, a decode window at its commit (the kept rows from conv_pend)
     float* conv = nullptr;
     size_t conv_floats = 0;                      // per layer
+    // a decode window's inputs (B x) per short-convolution layer until its commit ([layer][kWindow][n_embd]): the session's
+    // own, so a window of other sessions between this one and its commit leaves them alone
+    float* conv_pend = nullptr;
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory

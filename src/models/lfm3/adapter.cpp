@@ -42,7 +42,8 @@ public:
         return {{"<|endoftext|>", "<|im_end|>"}, "<|im_start|>", "<|image|>", "<|video|>", "assistant", "system"};
     }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
-    int max_slots() const override { return 1; }
+    // with the KV pool the slots are state slots (conv histories), their windows packed into batch windows, as qwen35's
+    int max_slots() const override { return 64; }
     int quality_window() const override { return 0; }
     bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_resident == 0; }
     bool reads_beside(const program::CommonOptions&) const override { return true; }

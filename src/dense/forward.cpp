@@ -6,7 +6,17 @@ namespace basalt::dense {
 void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only) {
     const Geometry& g = m.g;
     const int C = g.conv_channels();
-    if (m.n_gdn == 0 || n <= 0) return;
+    if (n <= 0) return;
+    if (m.n_conv > 0)   // the short convolutions' histories after the kept rows
+        kernels::short_conv_commit(st.conv, st.conv_pend, n, g.n_embd, g.conv_taps, m.n_conv, st.conv_floats,
+                                   (size_t) kWindow * g.n_embd, s);
+    if (m.n_gdn == 0) {
+        if (m.n_conv > 0) {
+            if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
+            else cudaStreamSynchronize(s);
+        }
+        return;
+    }
     cudaMemcpyAsync(st.n_keep, &n, sizeof(int32_t), cudaMemcpyHostToDevice, s);
     kernels::GdnCommitLayers a;
     a.state = st.gdn;

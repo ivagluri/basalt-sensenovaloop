@@ -44,6 +44,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     }
     st.conv_floats = g.short_conv_layers() > 0 ? (size_t) g.n_embd * (g.conv_taps - 1) : 0;
     if (m.n_conv) st.conv = st.arena.take<float>((size_t) m.n_conv * st.conv_floats);
+    if (m.n_conv) st.conv_pend = st.arena.take<float>((size_t) m.n_conv * kWindow * g.n_embd);
     const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
     // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
     const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
