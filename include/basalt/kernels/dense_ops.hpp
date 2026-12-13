@@ -83,7 +83,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
                               float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
-/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
+/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 128 or 256): rows row0[k] .. row0[k + 1] are segment k's,
 /// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
 struct PrepSegs {
     int n = 0;

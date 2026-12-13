@@ -139,19 +139,24 @@ static inline void batch_attn_windowed(Model& m, const Layer& L, int il, int ai,
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
     const kernels::AttnBatchMeta* meta = batch_ameta(m);
     const kernels::RopeSpec& rope = g.window_of(il) > 0 ? g.rope_window : g.rope;
+    // every segment's queries and cache cells in one launch (cells from the batch table's pos0), then every segment's attention
     kernels::GqaWindowSeg sg[kernels::kWindowSegsMax];
+    kernels::PrepSegs ps;
+    ps.n = S;
     for (int k = 0, r0 = 0; k < S; r0 += segs[k].T, ++k) {
         SessionState& st = *segs[k].st;
         uint16_t *kc = st.kc[(size_t) ai], *vc = st.vc[(size_t) ai];
         const kernels::KvInt8 q8 = st.kq[(size_t) ai];
-        const int T = segs[k].T;
         const int32_t* pos_dev = &meta->pos0[k];
-        kernels::attn_qk_prepare(b.qfull + (size_t) r0 * g.n_head * 2 * hd, b.k + (size_t) r0 * g.n_kv * hd,
-                                 b.v + (size_t) r0 * g.n_kv * hd, L.q_norm, L.k_norm, g.eps, rope, b.pos + (size_t) r0 * 3, T,
-                                 g.n_head, g.n_kv, b.qo + (size_t) r0 * g.n_head * hd, kc, vc, segs[k].pos, s, hd, true, 0,
-                                 pos_dev, q8);
-        sg[k] = window_seg(m, il, kc, vc, q8, segs[k].pos, T, pos_dev);
+        ps.row0[k] = r0;
+        ps.row0[k + 1] = r0 + segs[k].T;
+        ps.kc[k] = kc;
+        ps.vc[k] = vc;
+        ps.cell0[k] = pos_dev;
+        ps.q8[k] = q8;
+        sg[k] = window_seg(m, il, kc, vc, q8, segs[k].pos, segs[k].T, pos_dev);
     }
+    kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s, hd);
     kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, hd, sg, S, b.attn, m.o.max_context, b.ao, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, rows, g.n_head, s, hd);
     win_out(m, L.o, wact(m, b.ag, L.o.type, (int64_t) g.n_head * hd, rows, s), L.post_mixer_norm, rows, s);
