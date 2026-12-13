@@ -1,6 +1,8 @@
-"""An lfm3 pack (LiquidAI LFM3-VL) from its checkpoint, for tools/convert/convert.py: the language model on the shared
+"""An lfm3 pack (LiquidAI's LFM3 family) from its checkpoint, for tools/convert/convert.py: the language model on the shared
 dense stack, named as the qwen35 pack names the parts it shares (checkpoint_qwen35.py's plan converts it), and what LFM3
-adds:
+adds. The family's checkpoints hold the same language model in different places (LAYOUTS, put into LFM3-VL's by adopt):
+LFM3-1.7B alone, LFM3-VL-2B and LFM3-Omni-2B beside a vision tower (and Omni's audio parts), LFM3-Audio-2B beside audio
+parts. The language model and any vision tower are converted; the audio encoder, depth decoder and codec are not.
 
   layers           24 of three kinds (config.json layer_types): a gated short convolution (conv), attention over the
                    whole context (full_attention) or over a sliding window (sliding_attention); a SwiGLU FFN in each
@@ -21,8 +23,8 @@ adds:
                    shortconv.l_cache
   tokenizer        byte-level BPE with ignore_merges, the lfm2 split (the glm4 split's rules with (?i:...) contractions)
 
-The vision tower and projector go to vision/mmproj as a clip GGUF of projector type lfm3_vl (see mmproj below), the text
-model's metadata to vision/text_vocab. Needs numpy.
+A vision tower and its projector go to vision/mmproj as a clip GGUF of projector type lfm3_vl (see mmproj below), the
+text model's metadata to vision/text_vocab; a checkpoint without one gives a text pack. Needs numpy.
 """
 from __future__ import annotations
 
@@ -71,8 +73,59 @@ Q.METHODS.update(sconv="the depthwise kernel [H][1][L] as [H][L]",
                  qgate="q_proj's rows per head, each head's gate_proj row repeated head_dim times after them")
 
 
+# a family checkpoint's config.json model_type -> (the key its text model's config is under, None: the whole config; the
+# prefix of the text model's tensors)
+LM = "model.language_model."   # LFM3-VL's: what the plan reads
+LAYOUTS = {
+    "lfm3_vl": ("text_config", LM),
+    "lfm3_omni": ("text_config", LM),
+    "lfm3": (None, "model."),
+    "lfm3_audio": ("lfm", "lfm.model."),
+}
+VISION_PARTS = ("model.vision_tower.", "model.multi_modal_projector.")
+
+
+def text_config(config: dict) -> dict:
+    """The text model's config of a family checkpoint ({} for another model)."""
+    lay = LAYOUTS.get(config.get("model_type"))
+    if lay is None:
+        return {}
+    return config if lay[0] is None else config.get(lay[0], {})
+
+
 def is_lfm3(config: dict) -> bool:
-    return config.get("model_type") == "lfm3_vl" and config.get("text_config", {}).get("model_type") == ARCH
+    return text_config(config).get("model_type") == ARCH
+
+
+def adopt(ck) -> bool:
+    """`ck` in LFM3-VL's layout: the text model's tensors under LM, its config as ck.text, and only they and a vision
+    tower in ck.order (the audio parts are left out). True when it holds a vision tower."""
+    if not is_lfm3(ck.config):
+        raise S.ConvertError(f"config.json: model_type {ck.config.get('model_type')}, expected an LFM3 family checkpoint "
+                             f"({', '.join(LAYOUTS)}) whose text model is {ARCH}")
+    prefix = LAYOUTS[ck.config["model_type"]][1]
+    ck.text = text_config(ck.config)
+    if prefix != LM:
+        ren = {k: LM + k[len(prefix):] for k in ck.t if k.startswith(prefix)}
+        if any(r in ck.t for r in ren.values()):
+            raise S.ConvertError(f"the checkpoint holds both {prefix}* and {LM}* tensors")
+        ck.t = {ren.get(k, k): v for k, v in ck.t.items()}
+        ck.order = [ren.get(k, k) for k in ck.order]
+    vision = "vision_config" in ck.config and any(k.startswith(VISION_PARTS[0]) for k in ck.t)
+    ck.order = [k for k in ck.order if k.startswith(LM) or (vision and k.startswith(VISION_PARTS))]
+    return vision
+
+
+def token_id(ck, key: str, content: str) -> int:
+    """config.json's `key`, else the id of the tokenizer's added token `content` (Omni's config names no vision start)."""
+    if key in ck.config:
+        return int(ck.config[key])
+    tj = ck.dir / "tokenizer.json"
+    added = json.loads(tj.read_text(encoding="utf-8")).get("added_tokens", []) if tj.is_file() else []
+    for t in added:
+        if t.get("content") == content:
+            return int(t["id"])
+    raise S.ConvertError(f"config.json has no {key} and tokenizer.json no {content}")
 
 
 class Lfm3Plan(Q.Plan):
@@ -81,8 +134,7 @@ class Lfm3Plan(Q.Plan):
     RULES, GLOBALS = LAYER, GLOBAL
 
     def __init__(self, ck, head=None, mlp_nvfp4=False):
-        if not is_lfm3(ck.config):
-            raise S.ConvertError(f"config.json: model_type {ck.config.get('model_type')}, expected lfm3_vl with an lfm3 text model")
+        self.has_vision = adopt(ck)
         if mlp_nvfp4:
             self.RULES = {k: (r[0], "FP4Q" if k.startswith("feed_forward.") else r[1], r[2]) for k, r in LAYER.items()}
         super().__init__(ck, None)
@@ -106,8 +158,7 @@ class Lfm3Plan(Q.Plan):
         del t
 
     def keys(self, ck):
-        return [k for k in ck.order
-                if not k.startswith(("model.vision_tower.", "model.multi_modal_projector.")) and not k.endswith(GATE)]
+        return [k for k in ck.order if not k.startswith(VISION_PARTS) and not k.endswith(GATE)]
 
     def _check_config(self, tc):
         if tc.get("model_type") != ARCH:
@@ -197,19 +248,21 @@ class Lfm3Plan(Q.Plan):
             A + "rope.freq_base": C.f32(rope["full_attention"]["rope_theta"]),
             A + "rope.freq_base_swa": C.f32(rope["sliding_attention"]["rope_theta"]),
             A + "shortconv.l_cache": int(tc["conv_L_cache"]),
-            A + "image_token_id": int(c["image_token_id"]),
-            A + "video_token_id": int(c["video_token_id"]),
-            A + "vision_start_token_id": int(c["vision_start_token_id"]),
             "general.file_type": 7,
             "general.quantization_version": 2,
         })
+        if self.has_vision:
+            kv.update({A + "image_token_id": int(c["image_token_id"]), A + "video_token_id": int(c["video_token_id"]),
+                       A + "vision_start_token_id": token_id(ck, "vision_start_token_id", "<|vision_start|>")})
         if float(tc.get("rms_norm_eps", tc["norm_eps"])) != float(tc["norm_eps"]):
             raise S.ConvertError("config.json: the q/k norms' eps differs from the layers' (the pack keeps one)")
         kv.update(C.tokenizer_kv(ck, "lfm2", LFM2_HF_SPLIT))
         return kv
 
     def vision(self, job, tmp: pathlib.Path, name: str, kv: dict) -> dict:
-        """The LFM3 vision tower as vision/mmproj, the text vocabulary beside it; the `meta` entries."""
+        """The LFM3 vision tower as vision/mmproj, the text vocabulary beside it; the `meta` entries (none: a text pack)."""
+        if not self.has_vision:
+            return {}
         mp = tmp / "mmproj.gguf"
         mmproj(self.ck, mp, name)
         job.file("vision/mmproj", mp)

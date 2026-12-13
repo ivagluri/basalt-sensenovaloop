@@ -556,6 +556,10 @@ def warn_unofficial():
     print(msg, file=sys.stderr, flush=True)
 
 
+# the LFM3 family's checkpoints (checkpoint_lfm3.LAYOUTS): VL, the text model alone, Omni and Audio
+LFM3_TYPES = ("lfm3_vl", "lfm3", "lfm3_omni", "lfm3_audio")
+
+
 def checkpoint_model_type(d: Path) -> str | None:
     """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
     cfg = d / "config.json"
@@ -671,7 +675,7 @@ def main():
                          "(default), to NVFP4, or to Q8_0")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8); with an "
-                         "lfm3_vl one, rounded from BF16 (the rest Q8_0)")
+                         "LFM3 family one, rounded from BF16 (the rest Q8_0)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
@@ -812,8 +816,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
-        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified", "lfm3_vl"):
-            ap.error("--mlp-nvfp4 goes with a gemma4 or lfm3_vl --checkpoint")
+        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified", *LFM3_TYPES):
+            ap.error("--mlp-nvfp4 goes with a gemma4 or LFM3 family --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
@@ -849,7 +853,7 @@ def main():
             import checkpoint_sensenova_loop as L
             L.build(a, Job, fingerprint, die)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "lfm3_vl":
+        if checkpoint_model_type(Path(a.checkpoint)) in LFM3_TYPES:
             import checkpoint_lfm3 as F
             F.build(a, Job, fingerprint, die)
             return
