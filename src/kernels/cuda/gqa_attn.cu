@@ -277,7 +277,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
         const int dev = opt_in_device();
         if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
+            if (cudaFuncSetAttribute(prompt_f16_kernel<HD, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
                 cudaSuccess) {
                 basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
                 std::exit(1);
@@ -286,10 +286,36 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         }
         const int pb = PROWS / (n_head / n_kv);
         const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                         n_head, n_kv, pos0, T, out, far_kv, q8.cs);
+        prompt_f16_kernel<HD, false><<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(
+            q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, 0, kScaleLog2);
     }
     check("gqa_prompt_attn");
+}
+
+void gqa_prompt_attn_window(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                            int head_dim, int64_t pos0, int64_t T, int64_t window, int64_t cs, float* out, void* stream) {
+    if (T <= 0) return;
+    if (head_dim != 128 || n_kv < 1 || n_head % n_kv || PROWS % (n_head / n_kv) || window < 1 || pos0 + T > INT32_MAX) {
+        basalt::log::error("basalt", "gqa_prompt_attn_window: head width 128, a KV group that divides %d rows, a window of a cell or more", PROWS);
+        std::exit(1);
+    }
+    using Smem = PromptSmemT<128>;
+    static std::atomic<bool> raised[64];
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_f16_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem)) !=
+            cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn_window: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    prompt_f16_kernel<128, true><<<grid, PNW * 32, sizeof(Smem), (cudaStream_t) stream>>>(
+        q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, KvFar{}, cs, window,
+        (float) (1.4426950408889634 / std::sqrt(128.0)));
+    check("gqa_prompt_attn_window");
 }
 
 void kv8_rotate_rows(float* x, int64_t rows, void* stream) {
