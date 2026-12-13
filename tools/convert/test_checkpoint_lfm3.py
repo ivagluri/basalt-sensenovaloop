@@ -1,6 +1,7 @@
 """Tests for checkpoint_lfm3.py on a tiny synthetic BF16 LFM3-VL checkpoint: four text layers (a conv, full attention, a
 conv, sliding attention) with narrow matrices, a two-layer vision tower (a conv, then attention) and its projector, and
-tokenizer files. The plan and the metadata read headers and config files only; the vision tower is written as its
+tokenizer files; and the same text model as the family's other checkpoints hold it (LFM3-1.7B alone, Omni with the tower
+and audio parts, Audio with audio parts), which give the VL checkpoint's plan. The plan and the metadata read headers and config files only; the vision tower is written as its
 projector GGUF and read back; the merged query/gate rows and the conv kernels are checked on values.
 
     python3 tools/convert/test_checkpoint_lfm3.py"""
@@ -93,16 +94,36 @@ def vision_tensors():
     return t
 
 
-def fixture(d: Path, edit=None, drop=()):
-    cfg = {"model_type": "lfm3_vl", "image_token_id": 16, "video_token_id": 17, "vision_start_token_id": 15,
-           "projector_hidden_act": "gelu", "projector_bias": True, "projector_layer_norm_eps": 1e-6,
-           "projector_hidden_size": 4 * VE, "text_config": dict(TEXT), "vision_config": json.loads(json.dumps(VISION))}
+# audio parts the converter leaves out (a few of each kind the Omni and Audio checkpoints hold)
+AUDIO = {"lfm3_omni": ("model.audio_encoder.lfm.layers.0.operator_norm.weight", "model.audio_projector.linear_1.weight",
+                       "model.depth_decoder.model.layers.0.operator_norm.weight", "model.codebook_embedding.weight"),
+         "lfm3_audio": ("encoder.lfm.lfm.layers.0.operator_norm.weight", "depthformer.model.layers.0.operator_norm.weight",
+                        "codebook_embedding.weight", "depth_linear.weight")}
+
+
+def fixture(d: Path, edit=None, drop=(), layout="lfm3_vl"):
+    """The checkpoint as `layout` (checkpoint_lfm3.LAYOUTS) holds it."""
+    prefix = {"lfm3_vl": "model.language_model.", "lfm3_omni": "model.language_model.", "lfm3": "model.",
+              "lfm3_audio": "lfm.model."}[layout]
+    vision = layout in ("lfm3_vl", "lfm3_omni")
+    if vision:
+        cfg = {"model_type": layout, "image_token_id": 16, "video_token_id": 17, "projector_hidden_act": "gelu",
+               "projector_bias": True, "projector_layer_norm_eps": 1e-6, "projector_hidden_size": 4 * VE,
+               "text_config": dict(TEXT), "vision_config": json.loads(json.dumps(VISION))}
+        if layout == "lfm3_vl":   # Omni's config names no vision start: the tokenizer's <|vision_start|> (id 15)
+            cfg["vision_start_token_id"] = 15
+    elif layout == "lfm3":
+        cfg = dict(TEXT)
+    else:
+        cfg = {"model_type": "lfm3_audio", "lfm": dict(TEXT), "codebooks": 12}
     if edit:
         edit(cfg)
-    t = {"model.language_model.embed_tokens.weight": bf(VOCAB, H), "model.language_model.embedding_norm.weight": bf(H)}
+    t = {prefix + "embed_tokens.weight": bf(VOCAB, H), prefix + "embedding_norm.weight": bf(H)}
     for l, kind in enumerate(KINDS):
-        t.update(layer(f"model.language_model.layers.{l}.", kind))
-    t.update(vision_tensors())
+        t.update(layer(f"{prefix}layers.{l}.", kind))
+    if vision:
+        t.update(vision_tensors())
+    t.update({k: bf(H, H) for k in AUDIO.get(layout, ())})
     for k in drop:
         del t[k]
     write_safetensors(d / "model.safetensors", t)
@@ -178,6 +199,36 @@ class Lfm3PlanTest(unittest.TestCase):
         self.assertEqual(kv[A + "shortconv.l_cache"], LC)
         self.assertEqual(kv["tokenizer.ggml.pre"], "lfm2")
         self.assertAlmostEqual(kv["general.sampling.penalty_repeat"], 1.1, places=6)
+
+    def test_family_layouts(self):
+        """LFM3-1.7B, Omni and Audio give the VL checkpoint's plan; only VL and Omni carry a vision tower."""
+        vl, vl_kv = self.plan()
+        for layout in ("lfm3", "lfm3_omni", "lfm3_audio"):
+            with self.subTest(layout=layout):
+                plan, kv = self.plan(layout=layout)
+                self.assertEqual({n: (t.form, t.src, t.ne) for n, t in plan.tensors.items()},
+                                 {n: (t.form, t.src, t.ne) for n, t in vl.tensors.items()})
+                vision = layout == "lfm3_omni"
+                self.assertEqual(plan.has_vision, vision)
+                self.assertEqual("lfm3.image_token_id" in kv, vision)
+                if vision:
+                    self.assertEqual(kv["lfm3.vision_start_token_id"], 15)   # from the tokenizer
+                same = {k: v for k, v in kv.items() if "token_id" not in k and k != "general.name"}
+                self.assertEqual(same, {k: v for k, v in vl_kv.items() if k in same})
+        with tempfile.TemporaryDirectory() as tmp:   # the audio parts are not in the order the plan reads
+            d = Path(tmp)
+            fixture(d, layout="lfm3_audio")
+            ck = C.Checkpoint(d)
+            self.assertFalse(L.adopt(ck))
+            self.assertTrue(all(k.startswith(L.LM) for k in ck.order))
+            self.assertEqual(len(ck.order), sum(1 for k in ck.t if k.startswith(L.LM)))
+
+    def test_family_refusals(self):
+        def other_text(c):
+            (c["lfm"] if "lfm" in c else c)["model_type"] = "lfm2"
+        for layout in ("lfm3", "lfm3_audio"):
+            with self.subTest(layout=layout), self.assertRaises(S.ConvertError):
+                self.plan(layout=layout, edit=other_text)
 
     def test_mmproj(self):
         with tempfile.TemporaryDirectory() as tmp:
