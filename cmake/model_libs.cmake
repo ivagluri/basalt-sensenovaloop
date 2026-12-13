@@ -439,7 +439,7 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_SENSENOVA_LOOP)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_SENSENOVA_LOOP OR BASALT_MODEL_LFM3)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
@@ -623,6 +623,13 @@ if(BASALT_MODEL_QWEN35MOE)
 # qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
 add_library(model_qwen35moe INTERFACE)
 target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
+endif()
+
+if(BASALT_MODEL_LFM3)
+# LiquidAI LFM3: its own adapter; the pack loaded by the dense stack's loader (qwen35's Loaded) with its geometry
+add_library(model_lfm3 STATIC src/models/lfm3/adapter.cpp)
+target_include_directories(model_lfm3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_lfm3 PUBLIC model_qwen35)
 endif()
 
 if(BASALT_MODEL_SENSENOVA_LOOP)
