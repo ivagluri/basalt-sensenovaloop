@@ -75,10 +75,6 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
 // Per-session output copies (dacc, hid, logits) run outside the graph in Session::batch_take.
 void batch_body(Model& m, const BatchSeg* segs, int S) {
     const Geometry& g = m.g;
-    if (m.n_conv > 0 || g.attn_windowed()) {   // such a model's adapter runs one slot: no batch window reaches here
-        basalt::log::error("basalt dense", "%s: batch windows of short convolutions or windowed attention are not built", m.o.arch.c_str());
-        std::abort();
-    }
     WindowScratch& b = m.ws;
     const cudaStream_t s = segs[0].st->stream;
     const int H = g.n_embd;
@@ -99,6 +95,8 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             const Layer& L = w.layers[(size_t) g.layer_of(il)];
             run_layer(m, L, b.x, b.xs, b.hcoef, rows, s, [&] {
                 if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
+                else if (L.kind == Mixer::ShortConv) batch_conv(m, L, m.conv_index[(size_t) il], segs, S, rows, s);
+                else if (g.attn_windowed()) batch_attn_windowed(m, L, il, m.attn_index[(size_t) il], segs, S, rows, s);
                 else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
             }, [&] { win_ffn(m, L, rows, s); });
         }, s);

@@ -416,7 +416,7 @@ std::string Session::info_words() const {
 // The last window's accepted rows go into the recurrent state once the next call says where it starts.
 bool Session::join_commit() {
     if (!commit_pending_) return true;
-    if (m_.n_gdn) cudaStreamWaitEvent(st_.stream, st_.join, 0);
+    if (m_.n_gdn || m_.n_conv) cudaStreamWaitEvent(st_.stream, st_.join, 0);
     if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
             if (card.n_gdn == 0) return;
             const core::OnDevice on(dev);
@@ -480,7 +480,7 @@ Result Session::settle(int64_t pos, bool defer) {
     const bool written = st_.state_written;
     st_.state_written = false;
     if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
-    if (n > 0 && !swapped && m_.n_gdn) {
+    if (n > 0 && !swapped && (m_.n_gdn || m_.n_conv)) {   // (only GDN state swaps: a conv history always commits)
         cudaEventRecord(st_.fork, st_.stream);
         cudaStreamWaitEvent(st_.side, st_.fork, 0);
         commit_window(m_, st_, (int) n, st_.side, written);

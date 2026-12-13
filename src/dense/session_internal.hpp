@@ -83,7 +83,9 @@ protected:
     cudaStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
     bool batch_captured() const override { return !m_.split; }
-    bool batch_key_per_seg() const override { return false; }
+    // short convolutions' histories and windowed attention's cells are host pointers in the launch (batch_conv,
+    // batch_attn_windowed): such a model's window is captured per set of sessions, in order, with their rows
+    bool batch_key_per_seg() const override { return m_.n_conv > 0 || g_.attn_windowed(); }
     bool batch_key_sessions() const override { return false; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     static BatchSeg seg_of(const model::BatchView& v, int i);
