@@ -76,7 +76,12 @@ Both read cache and history addresses from the host, so a batch window is captur
 (`batch_key_per_seg`). `--diag-batch-check` passes bitwise at 4 and 16 conversations, the mixed-step check too.
 
 Drafting is refused (`--spec 0`). The KV cache is fp16 or int8 (`--kv nvfp4`, `k8v5` and `--kv-resident` are refused for
-the windowed layers).
+the windowed layers). Keep fp16, the default: a prompt chunk reads an fp16 cache on the prompt kernel, but an int8 one on the
+window kernels, about two thirds the speed (20,344 against 29,971 t/s at 4,096 tokens).
+
+Decode windows read the Q8_0 matrices and the head from copies in Q8 planes on the window gemm (`Options::decode_planes`,
+made at load), as the routed-expert models' dense matrices: about 1.5 GiB more VRAM, decode at about 330 rather than 275
+tok/s, and KLD lower (the window gemm keeps the activations wider than MMQ's 8-bit rounding).
 
 ## Measurements
 
@@ -86,17 +91,20 @@ checkpoint's zero-tail rule: its logits then equal the checkpoint's own remote c
 loops on one token under 5.27's cache, so it cannot generate).
 
 - **Greedy text (Q8_0):** 64 of 64 tokens on a code prompt match the reference's uncached forward; after a 1,500-token
-  prompt, 40 of 48, up to a near-tie (top-2 gap 0.19). transformers' cached `generate()` drifts once a prompt passes the
+  prompt, 48 of 48 (40 before the prompt kernel took the windowed layers, up to a near-tie with a top-2 gap of 0.19). transformers' cached `generate()` drifts once a prompt passes the
   256-position window, so use the uncached forward as the reference.
 - **Quality:** on 20 chunks of wikitext against the BF16 reference (5060 Ti; decode speed from the 5070 Ti):
 
   | Pack | KLD | Same top-1 | PPL vs BF16 | Decode, 256 tokens |
   |---|---|---|---|---|
-  | Q8_0 | 0.00365 | 96.4% | -0.4% | 279 tok/s |
+  | Q8_0 | 0.00240 | 97.3% | -0.8% | 335 tok/s (512 tokens) |
+  | Q8_0, before decode read Q8 planes | 0.00365 | 96.4% | -0.4% | 279 tok/s |
   | NVFP4 MLP | 0.104 | 81.5% | +0.3% | 391 tok/s |
   | NVFP4 MLP + head | 0.114 | 80.4% | -0.7% | 416 tok/s |
   | Liquid's QAD Q4_0 GGUF, every projection 4-bit (as Q8_0 blocks, exact) | 0.141 | 78.8% | +0.6% | |
   | Liquid's Q8_0 GGUF (as a pack) | 0.00332 | 96.7% | -0.4% | |
+
+  The NVFP4 and Liquid rows were measured before decode read Q8 planes.
 
   llama.cpp b12004 on Liquid's Q8_0 GGUF scores KLD 0.0032 (same top-1 96.5%) on the same base.
 
@@ -104,18 +112,28 @@ loops on one token under 5.27's cache, so it cannot generate).
   MLP weights are as far from BF16 as ours (relative error 0.095 on every tensor checked), and it adds 4-bit activations.
   Its GGUF needs llama.cpp b12088 or newer (b12004 gives KLD 7.1, NaN on the CPU). Liquid's quantization-aware distilled
   Q4_0 is further from BF16 than the NVFP4 MLP pack. Liquid publishes no NVFP4 quality numbers.
-- **One stream** (`basalt-bench -t conv,struct,prose -p 512,4096,16384,65536 -- --kv int8`, 5070 Ti at 300 W, Q8_0, one
-  cold run each), against llama.cpp b12004's `llama-bench` on Liquid's Q8_0 GGUF (flash attention, warm mean of 5):
+- **One stream** (`basalt-bench -t conv,struct,prose -p 512,4096,16384,65536 -r 3`, fp16 cache, 5070 Ti at 300 W, Q8_0,
+  mean of 3), against llama.cpp b12004's `llama-bench` on Liquid's Q8_0 GGUF (flash attention, warm mean of 5):
 
-  | Test | Basalt | llama.cpp |
-  |---|---|---|
-  | Prompt 512 | 13,400 t/s | 28,465 t/s |
-  | Prompt 4,096 | 19,505 t/s | 29,690 t/s |
-  | Prompt 16,384 | 16,336 t/s | 27,003 t/s |
-  | Prompt 65,536 | 10,234 t/s | |
-  | Decode | 270-275 tok/s (conv, struct, prose: 700 to 8,192 tokens each) | 337 tok/s (tg128) |
+  | Test | Basalt | Basalt, `--prompt-cache 0` | llama.cpp |
+  |---|---|---|---|
+  | Prompt 512 | 11,408 t/s | 29,778 t/s | 28,465 t/s |
+  | Prompt 4,096 | 29,971 t/s | 33,392 t/s | 29,690 t/s |
+  | Prompt 16,384 | 26,741 t/s | 29,732 t/s | 27,003 t/s |
+  | Prompt 65,536 | 19,757 t/s | 21,222 t/s | |
+  | Decode | 325-332 tok/s (conv, struct, prose: 700 to 8,192 tokens each) | the same | 337 tok/s (tg128) |
 
-  Basalt's one-stream speed is untuned: the short convolution and windowed attention run on plain kernels.
+  llama-bench times the forward pass alone. A Basalt request also checkpoints the conversation for the next turn (the
+  prompt cache, on by default): it reads the prompt to its last turn boundary, saves the convolutions' state and the
+  cache to host memory, then reads the few tokens after it as a second chunk. At 512 tokens that is most of the request's
+  time; `--prompt-cache 0` leaves it out. The first request of a process also loads its kernels (about 37 ms).
+
+  Before the performance pass: prompt 13,400 / 19,505 / 16,336 / 10,234 t/s and decode 270-275 tok/s (int8 cache, one
+  cold run). The pass:
+  - the windowed and full attention layers read a prompt chunk on the fp16 prompt kernel (`gqa_prompt_attn_window`,
+    width 128 with a sliding window) in place of the window kernels 128 rows at a time;
+  - a long short-convolution run computes every row at once (`short_conv`, bitwise the row-by-row kernel);
+  - decode reads Q8 planes (above).
 - **Image embeddings** against the reference on a 512 x 384 picture:
   - mean cosine similarity 0.99991, relative L2 1.1% (bf16 activations);
   - on a 512 x 512 photo, 0.9998.
@@ -125,10 +143,12 @@ loops on one token under 5.27's cache, so it cannot generate).
 
   | Engine | GPU | One at a time | 16 at once |
   |---|---|---|---|
-  | Basalt, 16 slots | 5070 Ti | 9.2 img/s | 28.6 img/s |
+  | Basalt, 16 slots | 5070 Ti | 10.4 img/s | 32.1 img/s |
+  | Basalt, 16 slots (before the performance pass) | 5070 Ti | 9.2 img/s | 28.6 img/s |
   | Basalt, 16 slots | 5060 Ti | 5.8 img/s | 18.8 img/s |
   | Basalt, one slot (before batch windows) | 5070 Ti | 9.2 img/s | 9.4 img/s |
   | llama.cpp (b12004, Q8_0 + BF16 mmproj) | 5070 Ti | 8.2 img/s | 16.3 img/s |
 
-  With 16 slots, the 76 answers at 16 at once are the same as one at a time, word for word. The two engines agree on the
+  With 16 slots, the 76 answers at 16 at once are the same as one at a time, word for word. After the performance pass,
+  51 of 76 answers are word for word the ones before it and 64 start with the same five words. The two engines agree on the
   first five words for 55 of 76 pictures (before the rotary fix).
