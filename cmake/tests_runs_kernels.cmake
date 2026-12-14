@@ -176,6 +176,11 @@ add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity_window.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
+# the dense stack's decode hand-off of routed experts off the card (dense/tier.hpp), against a host model of it, bitwise
+add_executable(tier_handoff_test tests/kernels/tier_handoff_test.cpp)
+target_link_libraries(tier_handoff_test PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME tier_handoff_test COMMAND tier_handoff_test)
+set_tests_properties(tier_handoff_test PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
 add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)

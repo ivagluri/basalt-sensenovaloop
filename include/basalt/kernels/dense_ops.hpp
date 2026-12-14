@@ -161,6 +161,27 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
                     void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
                     const SelectorRows& sel = {});
 size_t candidate_path_pair_floats(int n, int top);
+
+// ---- routed experts off the card (dense/tier.hpp): a decode window's hand-off to the host through mapped memory
+
+/// The hand-off's words (mapped host memory): `ring` is 1 | layer << 8 | rows << 16 once a layer's rows and choices are
+/// out, `ticket` its sequence number; the host sets `done` to the ticket once the rows of the pairs off the card are in;
+/// `abort` (non-zero) releases every wait.
+struct TierBell {
+    alignas(64) uint32_t ring;
+    uint32_t ticket;
+    alignas(64) uint32_t done;
+    uint32_t abort;
+};
+constexpr int kTierRows = 128;    ///< a window's rows at most (dense::kBatch)
+constexpr int kTierPairs = 2048;  ///< its (row, slot) pairs at most
+/// When some pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices [rows][k] to ids_m
+/// and the rows x[r] (width floats) of the rows with such a pair to x_m (mapped), then the ticket and the ring.
+void tier_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
+               float* x_m, int32_t* ids_m, TierBell* bell, uint32_t* seq, void* stream);
+/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`.
+void tier_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out, int width,
+                TierBell* bell, const uint32_t* seq, void* stream);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.
 /// When `draws` is non-null, slot s uses device array entry `draws[s]` (else default argmax draw, no q outputs).
