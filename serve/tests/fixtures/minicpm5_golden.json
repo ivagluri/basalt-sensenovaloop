@@ -1,0 +1,117 @@
+{
+ "plain": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "kwargs": {},
+  "tools": null,
+  "prompt": "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "nothink": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "kwargs": {
+   "enable_thinking": false
+  },
+  "tools": null,
+  "prompt": "<s><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ "history": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4",
+    "reasoning_content": "Easy sum."
+   },
+   {
+    "role": "user",
+    "content": "And 3+3?"
+   }
+  ],
+  "kwargs": {},
+  "tools": null,
+  "prompt": "<s><|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nEasy sum.\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "tools": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "List files"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Use bash.",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "command": "ls -la\n| head",
+        "timeout": 5
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "command": "pwd"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "a.txt"
+   },
+   {
+    "role": "tool",
+    "content": "/home"
+   }
+  ],
+  "kwargs": {},
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   }
+  ],
+  "prompt": "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a command\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"integer\"}}, \"required\": [\"command\"]}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nList files<|im_end|>\n<|im_start|>assistant\n<think>\nUse bash.\n</think>\n\n<function name=\"bash\"><param name=\"command\"><![CDATA[ls -la\n| head]]></param><param name=\"timeout\">5</param></function>\n<function name=\"bash\"><param name=\"command\">pwd</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\na.txt\n</tool_response>\n<tool_response>\n/home\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ }
+}
