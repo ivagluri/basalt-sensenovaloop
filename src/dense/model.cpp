@@ -696,7 +696,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
                           (double) m->encoder->weights_bytes() / 1073741824.0);
     }
-    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, (size_t) moe_tile(g), true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;

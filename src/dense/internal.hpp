@@ -112,6 +112,9 @@ struct WindowScratch {
 /// alone, a few MiB each), counted in the pool's budget (core::PooledKv::set_unmapped).
 constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
+constexpr int kMoePairs = 32768;   // the most (row, expert) pairs moe::group takes at once
+/// A prompt chunk's rows a routed-expert tile takes: kMoeTile, fewer when its pairs would pass kMoePairs (top-16).
+inline int moe_tile(const Geometry& g) { return std::min(kMoeTile, kMoePairs / std::max(1, g.moe_used)); }
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
