@@ -91,6 +91,8 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
   A SenseNova Loop checkpoint (model_type sensenova_loop; tools/convert/checkpoint_sensenova_loop.py) converts the same
   way as a sensenova_loop pack, a BF16 one's projections Q8_0: its loop, its hyper-connection routers (FP32) and its YaRN
   rope as the checkpoint gives them; its pack drafts with the MTP layer, or with --drafter the DFlash 2 drafter.
+  A MiniCPM5 MoE checkpoint (model_type minicpm5_moe; tools/convert/checkpoint_minicpm5.py) converts to a minicpm5_moe
+  pack: routed experts NVFP4, the other projections and the head Q8_0 (--head nvfp4: the head NVFP4).
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
 
@@ -900,6 +902,12 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "sensenova_loop":
             import checkpoint_sensenova_loop as L
             L.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "minicpm5_moe":
+            if a.drafter:
+                ap.error("--drafter goes with a qwen35 checkpoint")
+            import checkpoint_minicpm5 as P
+            P.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) in LFM3_TYPES:
             import checkpoint_lfm3 as F
