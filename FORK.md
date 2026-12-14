@@ -1,4 +1,4 @@
-# basalt-sensenovaloop
+# basalt-small
 
 A fork of [Basalt](https://github.com/jesdga95/basalt) that adds
 [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B): a dense 9B model whose middle 24 layers run twice
@@ -30,7 +30,7 @@ prompts and decodes at about llama.cpp's speed. Guide:
 ## Quick start
 
 ```sh
-git clone https://github.com/ivagluri/basalt-sensenovaloop && cd basalt-sensenovaloop
+git clone https://github.com/ivagluri/basalt-small && cd basalt-small
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=sensenova_loop
 cmake --build build -j
 pip install -r requirements.txt
