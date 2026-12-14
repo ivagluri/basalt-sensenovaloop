@@ -25,9 +25,10 @@ int main(int argc, char** argv) {
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin
     // times 0.1 ln(factor) + 1), the angle rounded as the kernel takes it (fp32 position times fp32 frequency); then a
     // zero-tail partial rotary (RopeSpec::angles, LFM3's: pairs from `angles` on keep frequency 0, unturned); then no q/k
-    // norm (both null: the heads as projected, rotated)
-    for (const int mode : {0, 1, 2, 3}) {
-        const bool yarn = mode == 1, tail = mode == 2, bare = mode == 3;
+    // norm (both null: the heads as projected, rotated); then keys alone (a block drafter's context: no queries, a null
+    // q_norm, k_norm normed)
+    for (const int mode : {0, 1, 2, 3, 4}) {
+        const bool yarn = mode == 1, tail = mode == 2, bare = mode == 3, keys = mode == 4;
         const int T = 3;
         std::vector<float> qf((size_t) T * NH * 2 * HD), k((size_t) T * NKV * HD), v(k.size()), qn(HD), kn(HD);
         for (auto& x : qf) x = nd(rng);
@@ -75,8 +76,12 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(d_qn, qn.data(), HD * 4, cudaMemcpyHostToDevice), "copy");
         ck(cudaMemcpy(d_kn, kn.data(), HD * 4, cudaMemcpyHostToDevice), "copy");
         ck(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "copy");
-        basalt::kernels::attn_qk_prepare(d_qf, d_k, d_v, bare ? nullptr : d_qn, bare ? nullptr : d_kn, 1e-6f, rope, d_pos, T, NH,
-                                         NKV, d_qo, d_kc, d_vc, cell0, nullptr);
+        if (keys)
+            basalt::kernels::attn_qk_prepare(nullptr, d_k, d_v, nullptr, d_kn, 1e-6f, rope, d_pos, T, 0, NKV, nullptr, d_kc, d_vc,
+                                             cell0, nullptr);
+        else
+            basalt::kernels::attn_qk_prepare(d_qf, d_k, d_v, bare ? nullptr : d_qn, bare ? nullptr : d_kn, 1e-6f, rope, d_pos, T,
+                                             NH, NKV, d_qo, d_kc, d_vc, cell0, nullptr);
         std::vector<float> qo((size_t) T * NH * HD);
         std::vector<uint16_t> kc((size_t) (cell0 + T) * NKV * HD);
         ck(cudaMemcpy(qo.data(), d_qo, qo.size() * 4, cudaMemcpyDeviceToHost), "copy");
@@ -85,6 +90,7 @@ int main(int argc, char** argv) {
         for (int t = 0; t < T; ++t)
             for (int j = 0; j < NH + NKV; ++j) {
                 const bool isq = j < NH;
+                if (keys && isq) continue;
                 const float* x = isq ? &qf[((size_t) t * NH + j) * 2 * HD] : &k[((size_t) t * NKV + (j - NH)) * HD];
                 const float* w = isq ? qn.data() : kn.data();
                 double ss = 0;
@@ -105,7 +111,7 @@ int main(int argc, char** argv) {
                     else ek.add(h2f(kc[(((size_t) cell0 + t) * NKV + (j - NH)) * HD + i]), r[(size_t) i]);
                 }
             }
-        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : tail ? " (zero-tail partial rotary)" : bare ? " (no q/k norm)" : "",
+        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : tail ? " (zero-tail partial rotary)" : bare ? " (no q/k norm)" : keys ? " (keys alone, k norm)" : "",
                     eq.abs, eq.rel, ek.abs, ek.rel);
         if (eq.abs > 1e-3 || ek.rel > 2e-3) ++fails;
     }
