@@ -1,6 +1,7 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 
 #include <limits>
 
@@ -32,6 +33,7 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
     d.eps = f("attention.layer_norm_rms_epsilon");
     const int n_blocks = u("block_count");
     d.final_norm = u("feature.final_norm") != 0;
+    d.from_anchor = u("sample_from_anchor") != 0;
     d.target_layers.clear();
     if (const MetaValue* t = gg.get(A + "target_layers"))
         for (const MetaValue& x : t->items) d.target_layers.push_back((int) x.u);
@@ -40,7 +42,7 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
     const int ck = u("conv_kernel");
     const bool conv_ok = (ck == 0 && d.conv_group == 0) || (ck == 2 && d.conv_group > 0 && H % d.conv_group == 0);
     if (d.block < 2 || d.block > 16 || !targets_ok || !conv_ok || n_blocks <= 0 ||
-        d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > 8 ||
+        d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > kernels::kGqaMaxGroup ||
         (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 64 || d.rank <= 0 ||
         d.window <= 0) {
         err = "qwen35: the pack's block drafter has a shape the engine does not run";
@@ -249,7 +251,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "held, so the floor is held already", core::kv_floor_text(req.kv_floor).c_str(),
                           req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
     const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
-    if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
+    if (moe_ && (req.gpus.cards.size() > 1 || (want_block && !variant_))) {   // a variant's block drafter runs beside experts
         err = "qwen35moe: one card and the pack's MTP drafter only";
         return false;
     }
@@ -729,10 +731,16 @@ bool Loaded::block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, in
             return false;
         d.layers.push_back(L);
     }
-    d.sel_h = bf16(gg, "dflash.selector.hidden.weight", (int64_t) d.rank * H, err);
+    // DSpark's Markov head has no hidden projection: the selector's hidden is 1 (dense::BlockDrafter::sel_h null)
+    const bool has_sel_h = gg.find("dflash.selector.hidden.weight") != nullptr;
+    d.sel_h = has_sel_h ? bf16(gg, "dflash.selector.hidden.weight", (int64_t) d.rank * H, err) : nullptr;
     d.pred = bf16(gg, "dflash.selector.pred", (int64_t) d.rank * desc_.n_vocab, err);
     d.succ = bf16(gg, "dflash.selector.succ", (int64_t) d.rank * desc_.n_vocab, err);
-    if (!d.sel_h || !d.pred || !d.succ) return false;
+    if ((has_sel_h && !d.sel_h) || !d.pred || !d.succ) return false;
+    if (!has_sel_h && !d.from_anchor) {
+        err = "qwen35: the pack's block drafter has no selector projection";
+        return false;
+    }
     if (gg.find("dflash.selector.unary_scale") != nullptr) {
         d.sel_u_scale = floats(gg, "dflash.selector.unary_scale", d.block - 1, err);
         d.sel_c_scale = floats(gg, "dflash.selector.corr_scale", d.block - 1, err);

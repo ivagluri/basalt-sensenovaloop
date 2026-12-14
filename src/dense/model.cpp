@@ -673,8 +673,12 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": windowed attention keeps its cells fp16 or int8, every one on the card (no --kv nvfp4, k8v5 or --kv-resident)";
         return nullptr;
     }
-    if ((g.attn_windowed() || g.short_conv_layers() > 0) && o.drafter != Drafter::None) {
-        err = o.arch + ": a model with windowed attention or short convolutions drafts nothing (--spec 0)";
+    // a short convolution's history moves in place, which a rejected draft would leave wrong, and sliding windows have
+    // not been run with drafts; attention over the whole context on the windowed kernels (heads 128 wide) keeps its cells
+    // by position, as the 256-wide kernels do
+    const bool sliding = std::any_of(g.windows.begin(), g.windows.end(), [](int w) { return w > 0; });
+    if ((sliding || g.short_conv_layers() > 0) && o.drafter != Drafter::None) {
+        err = o.arch + ": a model with sliding-window attention or short convolutions drafts nothing (--spec 0)";
         return nullptr;
     }
     if (o.vision) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
@@ -796,6 +800,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     prefill::mmq::iota(b.iota, m->rows, nullptr);
+    if (o.drafter == Drafter::Block && !w.dflash.sel_h) {   // no selector projection: its hidden is 1 on every row, once
+        const std::vector<float> ones(W * (size_t) w.dflash.rank, 1.0f);
+        if (cudaMemcpy(b.bsel, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = o.arch + ": setting the block drafter's selector failed";
+            return nullptr;
+        }
+    }
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0) {
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;

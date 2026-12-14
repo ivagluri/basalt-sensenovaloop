@@ -7,8 +7,10 @@
 //     then the glm4 split, without ignore_merges
 //   - tools: <function name="N"><param name="P">V</param></function>, a text value in CDATA, no wrapper around a call
 //   - up to 64 running requests; one card
+//   - drafting: openbmb's DSpark drafter when the pack carries it (dflash.*), windows of 8 by default
 #include "models/minicpm5_moe/adapter.hpp"
 
+#include "basalt/core/model_file.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "models/minicpm5_moe/meta.hpp"
 #include "models/qwen35/loaded.hpp"
@@ -66,20 +68,34 @@ public:
     bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_resident == 0; }
     bool reads_beside(const program::CommonOptions&) const override { return true; }
     program::GpuModes gpu_modes() const override { return program::GpuModes{0, 0, 0}; }
-    int planned_spec(const program::CommonOptions&) const override { return 0; }
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        return has_drafter(o.model) ? kDraftSpec : 0;
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8") {
             basalt::log::error("basalt minicpm5_moe", "--kv %s: fp16 (the default) or int8", o.kv.c_str());
             return 2;
         }
-        // no drafter yet: --spec only sizes the windows a caller fills itself (basalt-bench's KLD gate verifies rows in windows)
+        // without a drafter --spec only sizes the windows a caller fills itself (basalt-bench's KLD gate verifies rows in windows)
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
-            basalt::log::error("basalt minicpm5_moe", "--spec %d: 0 to 16 rows a window (the model has no drafter)", o.spec);
+            basalt::log::error("basalt minicpm5_moe", "--spec %d: 0 (off) to 16 rows a window", o.spec);
             return 2;
         }
-        if (!o.spec_given) o.spec = 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? kDraftSpec : 0;
         return std::nullopt;
+    }
+
+private:
+    // a DSpark block drafts 7 tokens: with the anchor, 8 rows; a routed-expert window reads a different expert set per row
+    static constexpr int kDraftSpec = 8;
+    static bool has_drafter(const std::string& path) {
+        core::ModelFile file;
+        std::string err;
+        if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
+        const core::Json* t = file.meta().get("tensors");
+        return t != nullptr && t->get("dflash.fc.0.weight") != nullptr;
     }
 };
 
