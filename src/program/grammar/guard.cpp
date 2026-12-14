@@ -8,6 +8,7 @@
 
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/json_scan.hpp"
+#include "basalt/program/tokenizer.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::program::grammar {
@@ -98,7 +99,13 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
                 else if (key == form.think_close) out.think_close = (int32_t) id;
                 else if (blocks && key == form.answer_open) out.answer_open = (int32_t) id;
             }
-            if (ty == 5 || ty == 6) continue;   // unused and byte entries never appear as text
+            if (ty == 5) continue;
+            if (ty == 6) {   // a tool trigger may span a byte-fallback newline
+                const int byte = tokenizer::fallback_byte(key);
+                if (byte < 0) { err = "token_type.json: a byte-fallback token that is not <0xNN>"; return false; }
+                b.assign(1, (char) byte);
+                continue;
+            }
             if (ty == 3) {
                 // Control tokens referenced by the active tool form keep their literal text so tool grammars and
                 // triggers can match them; turn-ending control tokens stay non-text.

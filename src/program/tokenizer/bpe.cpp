@@ -139,14 +139,13 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     for (size_t id = 0; id < raw_.size(); ++id) {
         if (!have[id]) continue;
         if (spm_ && type_of(id) == 6) {   // <0xNN>: that byte
-            const std::string& t = raw_[id];
-            const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
-            if (t.size() != 6 || t.compare(0, 3, "<0x") != 0 || t[5] != '>' || hex(t[3]) < 0 || hex(t[4]) < 0) {
+            const int byte = tokenizer::fallback_byte(raw_[id]);
+            if (byte < 0) {
                 err = "token_type.json: a byte-fallback token that is not <0xNN>";
                 return false;
             }
-            raw_[id] = std::string(1, (char) (hex(t[3]) * 16 + hex(t[4])));
-            byte_id_[(uint8_t) raw_[id][0]] = (int32_t) id;
+            raw_[id].assign(1, (char) byte);
+            byte_id_[byte] = (int32_t) id;
             continue;
         }
         auto [it, fresh] = by_bytes.try_emplace(std::string_view(raw_[id]), (int32_t) id);
