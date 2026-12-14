@@ -128,10 +128,12 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }
     }
-    // slots 1 .. B-1 of each block: the head's candidates, then one path through them
+    // slots 1 .. B-1 of each block (0 .. B-1 from the anchor, BlockDrafter::from_anchor): the head's candidates, then one
+    // path through them
     // the head over the vocabulary's first rows only (a BPE vocabulary's ids run roughly by frequency): its picks there
-    // for a lone block, skip its unused anchor row 0 through the head and selector
-    const bool skip0 = S == 1;
+    // for a lone block, skip its unused anchor row 0 through the head and selector (a from-anchor block reads it)
+    const bool skip0 = S == 1 && !bd.from_anchor;
+    const int lead = bd.from_anchor ? 0 : 1;   // a block's first drafting row
     const int Rh = skip0 ? R - 1 : R;
     const bool head_wg = on_wg(m.w.head.type);
     if (!head_wg && skip0) {
@@ -150,7 +152,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     } else {
         prod(m, m.w.head, hq, b.hl, Rh, s);
     }
-    {   // the selector's projection of every row (BF16 weights) on the window gemm; wnorm already packed b.xq when head_wg
+    if (bd.sel_h) {   // the selector's projection of every row (BF16 weights) on the window gemm; wnorm already packed b.xq when head_wg
         wg::Call c;
         c.fmt = wg::Format::Bf16;
         c.K = H;
@@ -160,12 +162,12 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     }
     for (int k = 0; k < S; ++k) {
         const size_t q0 = (size_t) r0[k];
-        const size_t h0 = skip0 ? 0 : q0 + 1;
-        const int B = widths[k];
-        kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
+        const size_t h0 = skip0 ? 0 : q0 + lead;
+        const int B = widths[k], n = B - lead;   // its drafts
+        kernels::row_logprobs(b.hl + h0 * (size_t) nv, n, nv, b.tok + q0 + lead, bd.top_k, b.blp, b.lp_scratch, s);
         if (bd.sel_u_scale != nullptr && sts[k]->dtree != nullptr && sts[k]->dgreedy) {
             kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
-                                    bd.succ, bd.rank, sts[k]->win_tok, B - 1, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,
+                                    bd.succ, bd.rank, sts[k]->win_tok, n, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,
                                     bd.sel_c_scale);
         } else {
             kernels::CandidateDraw draw;
@@ -175,7 +177,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             draw.q_ids = sts[k]->dq_ids;
             draw.q_p = sts[k]->dq_p;
             kernels::candidate_path(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred, bd.succ, bd.rank,
-                                    sts[k]->win_tok, B - 1, sts[k]->dids, sts[k]->dconf, draw, s, bd.sel_u_scale, bd.sel_c_scale);
+                                    sts[k]->win_tok, n, sts[k]->dids, sts[k]->dconf, draw, s, bd.sel_u_scale, bd.sel_c_scale);
         }
     }
     };

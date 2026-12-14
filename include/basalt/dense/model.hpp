@@ -110,10 +110,14 @@ struct BlockDrafter {
     float theta = 0.0f, eps = 1e-6f;
     std::vector<int> target_layers;          ///< the target layers (layer visits) whose outputs it reads, in order
     bool final_norm = false;                 ///< then, as a last feature, the target's final normed rows (the head's input)
+    /// The anchor's row drafts too (DSpark): a block of B rows gives B drafts, row i the token after row i's position.
+    /// Without it the anchor's row only reads (DFlash): rows 1 .. B-1 give B - 1 drafts, row i the token at its position.
+    bool from_anchor = false;
     std::vector<Linear> fc;                  ///< per feature, its block of the feature projection
     const float *hidden_norm = nullptr, *norm = nullptr;
     std::vector<Layer> layers;
-    const uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;   // bf16 [rank][n_embd], [vocab][rank] x 2
+    // bf16 [rank][n_embd], [vocab][rank] x 2; sel_h null: the selector's hidden is 1 (DSpark's Markov bias, pred . succ)
+    const uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
     const float *sel_u_scale = nullptr, *sel_c_scale = nullptr;          // optional fp32 [block - 1] depth scales (UBTree)
 
     int layer_window(size_t l) const { return layers[l].window > 0 ? layers[l].window : window; }

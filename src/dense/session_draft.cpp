@@ -29,7 +29,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         if (room < m_.w.dflash.block) return {};   // near the context's end: fall back to plain decode
         if (width > room) width = (int) room;
         if (!block_draft(m_, st_, anchor, pos, width, err)) return fail(err);
-        n_draft_ = std::min(width - 1, max_window() - 1);
+        n_draft_ = std::min(width - (m_.w.dflash.from_anchor ? 0 : 1), max_window() - 1);   // a from-anchor block drafts every row
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
@@ -220,7 +220,8 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     for (int i = 1; i < n_act; ++i) cudaStreamWaitEvent(act_sts[(size_t) i]->stream, done_, 0);
     for (int i = 0; i < count; ++i)
         if (!ss[(size_t) i]->join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-    for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
+    const int lead = m_.w.dflash.from_anchor ? 0 : 1;   // a from-anchor block drafts every row
+    for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - lead);   // all the block's, as solo
     return {};
 }
 
