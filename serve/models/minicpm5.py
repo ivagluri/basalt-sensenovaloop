@@ -51,6 +51,7 @@ class MiniCPM5Parser:
         self.args: dict = {}
         self.first = True
         self.key, self.schema, self.text_value, self.raw, self.cdata = "", None, False, "", None
+        self.lead = False               # the answer after </think>: its opening newlines are the template's, dropped
 
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools:
@@ -69,7 +70,7 @@ class MiniCPM5Parser:
         i = self.buf.find(THINK_END)
         if i >= 0:
             self._emit(out, "reasoning", self.buf[:i])
-            self.buf, self.state = self.buf[i + len(THINK_END):], "content"
+            self.buf, self.state, self.lead = self.buf[i + len(THINK_END):], "content", True
             return True
         keep = hold_back(self.buf, (THINK_END,))
         self._emit(out, "reasoning", self.buf[:len(self.buf) - keep])
@@ -77,6 +78,10 @@ class MiniCPM5Parser:
         return False
 
     def _content(self, out: list) -> bool:
+        if self.lead:
+            if not self.buf.strip("\n"):
+                return False            # only newlines so far: the answer has not begun
+            self.buf, self.lead = self.buf.lstrip("\n"), False
         marks = [(i, tag) for tag in (THINK, FN_START) if (i := self.buf.find(tag)) >= 0]
         if marks:
             i, tag = min(marks, key=lambda x: x[0])
@@ -87,9 +92,10 @@ class MiniCPM5Parser:
             m = FN_HEAD.match(self.buf[i:])
             if not m:
                 rest = self.buf[i:]
-                if _prefix_of(rest, FN_START):   # the head's name is still coming
-                    self._emit(out, "content", self.buf[:i])
-                    self.buf = rest
+                if _prefix_of(rest, FN_START):   # the head's name is still coming: the newlines before it wait with it
+                    j = len(self.buf[:i].rstrip("\n"))
+                    self._emit(out, "content", self.buf[:j])
+                    self.buf = self.buf[j:]
                     return False
                 self._emit(out, "content", self.buf[:i + len(FN_START)])   # not a call: plain text
                 self.buf = self.buf[i + len(FN_START):]
@@ -102,7 +108,10 @@ class MiniCPM5Parser:
                 out.append(Event("tool_start", call=self.call))
             self._args(out, "{")
             return True
+        # newlines at the end are held too: before a call they are the template's joins, dropped
         keep = hold_back(self.buf, (THINK, FN_START))
+        rest = self.buf[:len(self.buf) - keep]
+        keep += len(rest) - len(rest.rstrip("\n"))
         self._emit(out, "content", self.buf[:len(self.buf) - keep])
         self.buf = self.buf[len(self.buf) - keep:]
         return False
@@ -186,7 +195,7 @@ class MiniCPM5Parser:
                            else json.dumps(value, ensure_ascii=False))
             self._args(out, "}")
             self.call = None
-        elif self.buf:
+        elif self.buf and not (self.lead and not self.buf.strip("\n")):
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
         self.buf = ""
         return out
