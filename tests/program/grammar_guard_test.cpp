@@ -21,6 +21,15 @@ int run_grammar_guard_test() {
         CHECK(!vocab_from_pack(kVocab, "{}", 14, {}, bad, err));
     }
 
+    {
+        PackVocab fallback;
+        std::string err;
+        CHECK(vocab_from_pack(R"({"<tool_call>":0,"<0x0A>":1,"<function=":2,"<0xFF>":3})", "[4,6,1,6]", 4, {}, fallback, err));
+        CHECK(fallback.vocab->bytes(1) == "\n");
+        CHECK(fallback.vocab->bytes(3) == "\xFF");
+        CHECK(!vocab_from_pack(R"({"<0xGG>":0})", "[6]", 1, {}, fallback, err));
+    }
+
     const std::string jo = R"({"kind":"json_object"})";
     std::string err;
     {   // a valid object passes; a refused row is reported and its mask allows the object's opener only

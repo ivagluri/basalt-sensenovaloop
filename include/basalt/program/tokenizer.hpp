@@ -14,6 +14,14 @@
 namespace basalt::program {
 
 namespace tokenizer {
+/// SentencePiece byte fallback. A missing character can span several of these tokens.
+inline int fallback_byte(std::string_view t) {
+    if (t.size() != 6 || !t.starts_with("<0x") || t[5] != '>') return -1;
+    const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    const int hi = hex(t[3]), lo = hex(t[4]);
+    return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
+}
+
 inline void whole_span(const char*, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size > 0) ends.push_back(size);
