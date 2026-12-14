@@ -95,8 +95,9 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   matrices for expert room (`Options::expert_planes`). Without a tier nothing changes: 14 packs' greedy ids are the
   same as before it (Qwen3.8-27B, LFM3 x4, SenseNova x2, MiniCPM5 x2 on this stack; Qwen4-35B, Flash-Next, Hy4-Flash,
   Inkling 2 Mini and Gemma 4 26B-A4B, whose engines do not link it). Qwen3.6-35B-A3B, which the earlier build could not
-  start on a 16 GB card, now starts there with its experts in the tier (`--spec 0`). Not run: DeepSeek 4.1 (a pack past
-  the test machine's disk beside the others), GLM-5.3-Flash (no pack).
+  start on a 16 GB card, now starts there with its experts in the tier (`--spec 0`). Also identical: ERNIE 5.5 Flash
+  (peer, experts in RAM and on the SSD, tiers pinned) and DeepSeek V4.1 Flash UD-IQ1_M (peer, RAM and SSD); GLM-5.3-Flash,
+  which has no published pack, on its tiny test pack (`tools/convert/glm5next_tiny_pack.py`).
 
 ## Licences and credits
 
