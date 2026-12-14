@@ -180,6 +180,13 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
+    if (m.tier && !m.tier->prompt_begin(st.stream, err)) return false;
+    struct PromptEnd {   // on every way out: windows learn and promote again
+        TierExperts* t;
+        ~PromptEnd() {
+            if (t) t->prompt_end();
+        }
+    } prompt_end{m.tier};
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     if (!paced) {

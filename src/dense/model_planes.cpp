@@ -184,6 +184,7 @@ bool decode_planes(Model& m, std::string& err) {
     }
     m.wd = m.w;
     if (m.g.moe_experts <= 0 && !m.o.decode_planes) return true;
+    if (m.g.moe_experts > 0 && !m.o.expert_planes) return true;
     namespace wg = kernels::wgemm;
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;

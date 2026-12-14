@@ -154,9 +154,22 @@ namespace {
 // launch_window's: each card's graph keyed by launch shape alone in its model's batch.
 bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
     const cudaStream_t s = segs[0].st->stream;
+    if (m.tier && !m.tier->begin_window(s, err)) return false;
     stage_batch(m, segs, S, tokens, pos3);
     int rows = 0;
     for (int k = 0; k < S; ++k) rows += segs[k].T;
+    // the tier's copies go out behind the window's layers, and its choices come back for the next window's lookups
+    struct TierEnd {
+        Model& m;
+        cudaStream_t s;
+        int rows;
+        ~TierEnd() {
+            if (m.tier) {
+                m.tier->issue_copies();
+                m.tier->end_window(rows, s);
+            }
+        }
+    } tier_end{m, s, rows};
     model::GraphLru<core::CapturedGraph>::Key key = batch_graph_key(m, segs, S);
     key.push_back((uint64_t) rows);
     if (core::CapturedGraph* g = m.batch.graphs.find(key)) {

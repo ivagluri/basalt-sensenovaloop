@@ -241,6 +241,8 @@ size_t chunk_bytes(const Geometry& g, size_t T, int64_t max_context) {
 
 }  // namespace
 
+void attach_tier(Model& m, TierExperts* tier) { m.tier = tier; }
+
 bool attach_drafter(Model& m, std::string& err) {
     if (m.drafter_steps.empty()) return true;
     void* tmp = nullptr;
@@ -560,13 +562,21 @@ namespace {
 uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
 }
+uint64_t pool_spare(const Model& m, uint64_t reserve) {
+    return reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));
+}
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));
+    const uint64_t spare = pool_spare(m, reserve);
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
+
+uint64_t start_room(const Model& m, uint64_t reserve) {
+    const bool mtp = m.o.drafter == Drafter::Mtp;
+    return pool_spare(m, reserve) + session_bytes(m.g, m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, 0, 0) + kSessionGraphs;
+}
 
 namespace {
 // with the KV pool: what one conversation of p positions takes from the pool, the first slot's pages (the largest slot's: it
