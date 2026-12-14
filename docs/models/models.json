@@ -15,6 +15,8 @@
     {"id": "Mistral-5-Nano", "name": "Mistral 5 Nano", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 4, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Mistral-5-Nano-Basalt", "guide": "mistral5.md"},
     {"id": "LFM3-VL-2B", "name": "LFM3-VL-2B", "type": "dense", "maxContext": 128000, "input": ["text", "image", "video"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "lfm3-vl.md"},
     {"id": "LFM3-VL-2B", "name": "LFM3-VL-2B", "type": "dense", "maxContext": 128000, "input": ["text", "image", "video"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "lfm3-vl.md"},
+    {"id": "SenseNova-Loop-9B", "name": "SenseNova Loop 9B", "type": "dense", "maxContext": 524288, "input": ["text", "image", "video"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "sensenova-loop.md"},
+    {"id": "Nanbeige4-3B", "name": "Nanbeige 4.3 / 4.2 3B", "type": "dense", "maxContext": 524288, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "nanbeige.md"},
     {"id": "MiniCPM5-15B-A2.5B", "name": "MiniCPM5 15B A2.5B", "type": "moe", "maxContext": 524288, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "minicpm5.md"}
   ]
 }

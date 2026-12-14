@@ -71,6 +71,21 @@ int main(int argc, char** argv) {
 #else
     expect("sensenova_loop", false);
 #endif
+#ifdef BASALT_MODEL_NANBEIGE
+    expect("nanbeige", true);
+#else
+    expect("nanbeige", false);
+#endif
+#ifdef BASALT_MODEL_LFM3
+    expect("lfm3", true);
+#else
+    expect("lfm3", false);
+#endif
+#ifdef BASALT_MODEL_MINICPM5_MOE
+    expect("minicpm5_moe", true);
+#else
+    expect("minicpm5_moe", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries

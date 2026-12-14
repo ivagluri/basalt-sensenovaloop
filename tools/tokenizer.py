@@ -121,7 +121,8 @@ IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "mistral5", "lfm2"}   # qw
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
-SENTENCEPIECE = {"gemma4"}
+SENTENCEPIECE = {"gemma4", "metaspace"}
+PRE_PATTERNS["metaspace"] = [r"(?s).+"]
 PRE_PATTERNS["gemma4"] = [r"(?s).+"]
 TYPE_BYTE = 6
 
@@ -330,10 +331,12 @@ class Tokenizer:
     def _encode_run(self, text: str, a: int, b: int, cuts: list[int]) -> list[int]:
         """`text[a:b]` BPE-d, pre-tokenized afresh at each of the sorted `cuts` inside it."""
         out: list[int] = []
+        prefix = self.pre == "metaspace" and a == 0 and b > a and not text.startswith((" ", "▁"))
         for c in cuts[bisect.bisect_right(cuts, a):bisect.bisect_left(cuts, b)]:
-            out.extend(self._encode_plain(text[a:c]))
+            out.extend(self._encode_plain((" " if prefix else "") + text[a:c]))
+            prefix = False
             a = c
-        out.extend(self._encode_plain(text[a:b]))
+        out.extend(self._encode_plain((" " if prefix else "") + text[a:b]))
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), cuts=()) -> list[int]:
@@ -399,7 +402,8 @@ class Tokenizer:
         return b
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
-        return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
+        text = b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
+        return text.removeprefix(" ") if self.pre == "metaspace" else text
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory

@@ -80,6 +80,9 @@ bool Geometry::attn_windowed() const {
 
 std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
+    if (norm_before != -1 && (physical.empty() || norm_before <= 0 || norm_before >= n_layers || hc_streams))
+        return "intermediate output norm requires an interior visit of a single-stream loop";
+    if (!gated_attention && !attn_windowed()) return "ungated attention requires the windowed attention path";
     if (!physical.empty()) {
         if ((int) physical.size() != n_layers) return "the loop's plan does not cover the layer visits";
         std::vector<char> run((size_t) n_layers, 0);
@@ -161,7 +164,8 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
         int64_t K;
         wg::Epilogue epi;
     };
-    std::vector<Shape> shapes = {{{2 * AQ, KV, KV}, 3, H, wg::Epilogue::Store}, {{2 * AQ}, 1, H, wg::Epilogue::Store},
+    const int64_t q_rows = g.gated_attention ? 2 * AQ : AQ;
+    std::vector<Shape> shapes = {{{q_rows, KV, KV}, 3, H, wg::Epilogue::Store}, {{q_rows}, 1, H, wg::Epilogue::Store},
                                  {{KV}, 1, H, wg::Epilogue::Store},          {{H}, 1, AQ, wg::Epilogue::Add},
                                  {{F, F}, 2, H, wg::Epilogue::SwiGLU},       {{F}, 1, H, wg::Epilogue::Store},
                                  {{H}, 1, F, wg::Epilogue::Add},             {{g.n_vocab}, 1, H, wg::Epilogue::Store},

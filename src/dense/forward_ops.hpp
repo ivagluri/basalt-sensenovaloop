@@ -851,6 +851,12 @@ static inline void win_tap_final(Model& m, const float* xn, float* dacc, int T, 
     kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
 }
 
+// A pass ends in the output norm. The next pass takes its rounded rows as the new residual.
+static inline void loop_norm(const Geometry& g, const Weights& w, uint16_t* x, float* tmp, int rows, cudaStream_t s) {
+    kernels::rms_norm_rows(x, w.out_norm, tmp, rows, g.n_embd, g.eps, s);
+    kernels::to_bf16(tmp, x, (int64_t) rows * g.n_embd, s);
+}
+
 // A window's layers [m.lb, m.le) of `rows` rows in m.ws.x, the drafter's features of its target layers into `dacc`; on a layer
 // split, each card takes the residual from the card before it and hands its own to the next (SplitHand).  A middle card
 // waits for the card after it and splices that card's rows into the hand the card before it is waiting on.  `layer` runs
@@ -870,6 +876,7 @@ static inline void window_layers(Model& m, int rows, float* dacc, LayerFn layer,
     }
     size_t next_target = 0, next_tap = 0;
     for (int il = m.lb; il < m.le; ++il) {
+        if (il == g.norm_before) loop_norm(g, m.wd, b.x, b.xn, rows, s);
         layer(il);
         if (block && next_target < bd.target_layers.size() && bd.target_layers[next_target] == il) win_tap(m, next_target++, b.x, dacc, rows, s);
         if (m.lb > 0 && next_tap < h->taps.size() && h->taps[next_tap] == il)

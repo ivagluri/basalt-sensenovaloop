@@ -641,6 +641,7 @@ public:
         bool ignore_merges = false;
         /// SentencePiece's BPE with byte fallback (program::Tokenizer::set_sentencepiece).
         bool sentencepiece = false;
+        bool prefix_space = false;   ///< Metaspace prepends a space to the first plain span
     };
     virtual PreTokenizer pretokenizer() const = 0;
     /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.

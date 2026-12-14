@@ -600,7 +600,8 @@ def main():
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
     ap.add_argument("--nvfp4", action="store_true",
-                    help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
+                    help="Nanbeige checkpoint: attention and MLP as NVFP4. hy4flash: from the BF16 GGUF, the routed "
+                         "experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
@@ -693,7 +694,7 @@ def main():
                          "(default), to NVFP4, or to Q8_0")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8); with an "
-                         "LFM3 family one, rounded from BF16 (the rest Q8_0)")
+                         "LFM3 family or Nanbeige checkpoint, rounded from BF16 (the rest Q8_0)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
@@ -861,8 +862,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
-        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified", *LFM3_TYPES):
-            ap.error("--mlp-nvfp4 goes with a gemma4 or LFM3 family --checkpoint")
+        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified", "nanbeige", *LFM3_TYPES):
+            ap.error("--mlp-nvfp4 goes with a gemma4, Nanbeige or LFM3 family --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
@@ -907,6 +908,10 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "minicpm5_moe":
             import checkpoint_minicpm5 as P   # --drafter: openbmb's DSpark drafter (MiniCPM5-15B-A2.5B-DSpark)
             P.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "nanbeige":
+            import checkpoint_nanbeige as N
+            N.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) in LFM3_TYPES:
             import checkpoint_lfm3 as F

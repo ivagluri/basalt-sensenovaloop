@@ -117,6 +117,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "sensenova_loop":
         from serve.models.sensenova_loop import SenseNovaLoop
         return SenseNovaLoop()
+    if arch == "nanbeige":
+        from serve.models.nanbeige import Nanbeige
+        return Nanbeige()
     if arch == "lfm3":
         from serve.models.lfm3 import Lfm3
         return Lfm3()

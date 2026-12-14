@@ -79,14 +79,7 @@ inline dense::Geometry geometry(const GgufFile& g, Loop& loop, std::string& err)
     o.hc_begin = loop.hc_start;
     o.hc_end = loop.hc_end;
     if (const MetaValue* s = key(g, "mhc.pre_scale")) o.hc_pre_scale = (float) s->num();
-    o.physical.clear();
-    for (int il = 0; il < loop.start; ++il) o.physical.push_back(il);
-    for (int c = 0; c < loop.count; ++c)
-        for (int il = loop.start; il < loop.end; ++il) o.physical.push_back(il);
-    for (int il = loop.end; il < n; ++il) o.physical.push_back(il);
-    o.n_layers = (int) o.physical.size();
-    o.kinds.clear();
-    for (int p : o.physical) o.kinds.push_back(loop.stored[(size_t) p]);
+    o.repeat_layers(loop.start, loop.end, loop.count);
     err = o.check();
     return o;
 }

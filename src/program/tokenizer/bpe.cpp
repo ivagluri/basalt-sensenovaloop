@@ -711,6 +711,12 @@ void Tokenizer::memo_grow() {
 }
 
 bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err) {
+    std::string prefixed;
+    if (prefix_space_ && out.empty() && !text.empty() && text.front() != ' ' && !text.starts_with("▁")) {
+        prefixed = ' ';
+        prefixed.append(text);
+        text = prefixed;
+    }
     pretokenize_(text.data(), text.size(), ends_);
     if (ends_.empty()) return true;
     const size_t min_need = out.size() + ends_.size();

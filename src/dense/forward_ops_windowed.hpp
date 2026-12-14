@@ -52,11 +52,11 @@ static inline void win_attn_windowed(Model& m, const Layer& L, int il, uint16_t*
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
-                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, b.pos0, q8);
+                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, g.gated_attention, 0, b.pos0, q8);
     const kernels::GqaWindowSeg sg = window_seg(m, il, kc, vc, q8, pos, T, b.pos0);
     kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, hd, &sg, 1, b.attn, m.o.max_context, b.ao, s);
-    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
-    win_out(m, L.o, wact(m, b.ag, L.o.type, (int64_t) g.n_head * hd, T, s), L.post_mixer_norm, T, s);
+    if (g.gated_attention) kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
+    win_out(m, L.o, wact(m, g.gated_attention ? b.ag : b.ao, L.o.type, (int64_t) g.n_head * hd, T, s), L.post_mixer_norm, T, s);
 }
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
@@ -91,7 +91,7 @@ static inline void chunk_attn_windowed(Model& m, const Layer& L, int il, uint16_
         if (const float* sc = post_scale(*l))
             kernels::scale_values(l == &L.q ? b.qfull : l == &L.k ? b.k : b.v, sc, (int64_t) T * l->rows, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.window_of(il) > 0 ? g.rope_window : g.rope, b.pos,
-                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, true, 0, nullptr, q8);
+                             T, g.n_head, g.n_kv, b.qo, kc, vc, pos, s, hd, g.gated_attention, 0, nullptr, q8);
     if (hd == 128) {   // the prompt kernel, the whole chunk in one launch (an int8 cache decoded tile by tile)
         const int w = g.window_of(il);
         kernels::gqa_prompt_attn_window(b.qo, kc, vc, g.n_head, g.n_kv, hd, pos, T, w > 0 ? w : m.o.max_context, q8, b.ao, s);
@@ -103,8 +103,8 @@ static inline void chunk_attn_windowed(Model& m, const Layer& L, int il, uint16_
                                           b.ao + (size_t) r0 * AQ, s);
         }
     }
-    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
-    chunk_out(m, L.o, b.ag, AQ, L.post_mixer_norm, T, s);
+    if (g.gated_attention) kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s, hd);
+    chunk_out(m, L.o, g.gated_attention ? b.ag : b.ao, AQ, L.post_mixer_norm, T, s);
 }
 
 // ---- batch windows
@@ -156,10 +156,10 @@ static inline void batch_attn_windowed(Model& m, const Layer& L, int il, int ai,
         ps.q8[k] = q8;
         sg[k] = window_seg(m, il, kc, vc, q8, segs[k].pos, segs[k].T, pos_dev);
     }
-    kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s, hd);
+    kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s, hd, g.gated_attention);
     kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, hd, sg, S, b.attn, m.o.max_context, b.ao, s);
-    kernels::attn_gate(b.ao, b.qfull, b.ag, rows, g.n_head, s, hd);
-    win_out(m, L.o, wact(m, b.ag, L.o.type, (int64_t) g.n_head * hd, rows, s), L.post_mixer_norm, rows, s);
+    if (g.gated_attention) kernels::attn_gate(b.ao, b.qfull, b.ag, rows, g.n_head, s, hd);
+    win_out(m, L.o, wact(m, g.gated_attention ? b.ag : b.ao, L.o.type, (int64_t) g.n_head * hd, rows, s), L.post_mixer_norm, rows, s);
 }
 
 }  // namespace forward_detail

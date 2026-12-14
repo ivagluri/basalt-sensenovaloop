@@ -676,7 +676,7 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         L.gamma = floats(gg, p + "ssm_norm.weight", g.gdn_state, err);
         if (!L.w_ab || !L.dt || !L.ssm_a || !L.conv || !L.gamma) return false;
     } else {
-        if (!linear(gg, p + "attn_q", 2 * AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
+        if (!linear(gg, p + "attn_q", g.gated_attention ? 2 * AQ : AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
             !linear(gg, p + "attn_v", KV, H, L.v, err) || !linear(gg, p + "attn_output", H, AQ, L.o, err))
             return false;
         if (!(variant_ && variant_->no_qk_norm)) {   // a variant without them leaves both null: the kernels skip the norm

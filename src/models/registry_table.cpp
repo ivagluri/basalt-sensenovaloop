@@ -22,6 +22,7 @@ const ModelShape kShapes[] = {
     {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, 0, "", nullptr},
     {"SenseNova-Loop-9B", "sensenova_loop", "sensenova_loop", 32, 4096, 0, "", nullptr},
     {"LFM3-VL-2B", "lfm3", "lfm3", 24, 2048, 0, "", nullptr},
+    {"Nanbeige4-3B", "nanbeige", "nanbeige", 22, 3072, 0, "", nullptr},
     {"MiniCPM5-15B-A2.5B", "minicpm5_moe", "minicpm5_moe", 28, 2048, 160, "", nullptr},
     {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, "", nullptr},
     {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, 0, "", nullptr},

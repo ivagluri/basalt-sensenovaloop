@@ -111,10 +111,10 @@ class Plan:
 
     ARCH = ARCH
     TEXT_TYPE = "qwen3_5_text"
+    LAYER_KEY = r"model\.language_model\.layers\.(\d+)\.(.+)"
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
     V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
     DENSE = True                        # a dense FFN: the checkpoint has no experts
-
     def keys(self, ck: C.Checkpoint):
         """The checkpoint tensors this plan maps, in order."""
         return ck.order
@@ -166,7 +166,7 @@ class Plan:
             if k.startswith("model.visual.") or QUANT_SIDE.search(k):
                 continue
             key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
-            m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
+            m = re.fullmatch(self.LAYER_KEY, key)
             mm = re.fullmatch(r"mtp\.layers\.0\.(.+)", key)
             if m:
                 rule, name = self.RULES.get(m.group(2)), lambda r: f"blk.{m.group(1)}.{r}"
