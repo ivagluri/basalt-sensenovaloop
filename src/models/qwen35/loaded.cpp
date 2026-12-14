@@ -282,6 +282,20 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
     const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
     tiered_ = moe_ && variant_ && variant_->tier;
+    if (moe_ && !variant_ && req.gpus.cards.size() <= 1) {   // qwen35moe: the tier only where its experts do not fit the card
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t experts_b = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts *
+                                   (uint64_t) (g.n_layers - g.moe_first);
+        if (experts_b + (2ull << 30) > (uint64_t) free_b) {
+            if (want_mtp) {
+                err = desc_.arch + ": the routed experts (" + std::to_string((unsigned long long) (experts_b >> 20)) +
+                      " MiB) do not fit the card; with some off it (RAM) run --spec 0: the MTP drafter needs them all on it";
+                return false;
+            }
+            tiered_ = true;
+        }
+    }
     if (tiered_ && (want_mtp || req.gpus.mode == program::GpuMode::Split)) {
         err = desc_.arch + ": the experts' tier runs on one card or in gpu-mode peer, without an MTP drafter";
         return false;
