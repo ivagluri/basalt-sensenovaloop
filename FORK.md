@@ -99,6 +99,15 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   (peer, experts in RAM and on the SSD, tiers pinned) and DeepSeek V4.1 Flash UD-IQ1_M (peer, RAM and SSD); GLM-5.3-Flash,
   which has no published pack, on its tiny test pack (`tools/convert/glm5next_tiny_pack.py`).
 
+## Keeping up with Basalt
+
+The fork is Basalt's release plus its own commits. At an upstream point release it takes (not necessarily every one),
+the fork's commits are rebased onto the release tag as a new branch, and `main` moves forward to it with a merge that
+keeps the rebased tree (`git merge -s ours` of the old `main`), so nothing is force-pushed. Before a sync reaches
+production: the build and the full test suite, the smoke test of every pack against the previous build, the fork
+models' greedy references and KLD gate, and the serving check of the production configuration against the current
+production image. Upstream commits are not cherry-picked, and upstream is not merged in between releases.
+
 ## Licences and credits
 
 Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova). The implementation follows the checkpoint's
