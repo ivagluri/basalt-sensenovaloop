@@ -103,6 +103,22 @@ Speed, `basalt-bench` (fixtures in `data/bench/minicpm5_moe`) against llama.cpp 
 DSpark's acceptance on the conv, struct and prose fixtures is 43.6%, 98.4% and 41.3%; on the coding prompt 59 of 63
 drafts (llama.cpp, the same drafter: 54 of 58).
 
+### Several conversations
+
+`basalt serve`, the DSpark pack, `max-context 32768`, `max-running 4`, fp16 KV, one RTX 5070 Ti, thinking off, one run
+each:
+
+| at once | DSpark: tok/s in all (each) | `--spec 0`: tok/s in all (each) |
+| --- | --- | --- |
+| 1 | 421 (433) | 295 (300) |
+| 2 | 499 (257-312) | 449 (230) |
+| 4 | 699 (182-215) | 664 (169-172) |
+
+Short prompts, 512 tokens out each. Drafting pays most alone: a batch window already reads the weights once for every
+conversation, and a draft's verify rows add work for each. Long prompts are read one after another: three new
+prompts of about 25k tokens each, at once, took 9.9 s to every first token with DSpark (about 7,400 t/s) and 8.0 s
+without (about 9,200 t/s); one alone reads at about 9,100 t/s.
+
 ### Experts off the card
 
 The same RTX 5070 Ti with a process holding all but 8,151 MiB of it (7.85 GB free, an 8 GB card's room), the CPU a
