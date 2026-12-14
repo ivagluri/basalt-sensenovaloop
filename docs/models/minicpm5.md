@@ -2,8 +2,9 @@
 
 openbmb's mixture-of-experts language model (`minicpm5_moe`), on the shared dense stack: 15B parameters, 2.5B used a
 token, text only. It runs with the same command as any model: `basalt serve PACK`. The pack fits one 16 GB card whole,
-with up to 64 conversations at once, and drafts with openbmb's DSpark drafter when the pack carries it. There is no
-published pack.
+with up to 64 conversations at once, and drafts with openbmb's DSpark drafter when the pack carries it. Where the card
+holds less (an 8 GB card, or the full 524,288-token context), the experts' tier keeps the rest in RAM or on a second
+card. There is no published pack.
 
 ## Pack
 
@@ -46,14 +47,30 @@ Markov head over the draft rows: each row's logits plus `markov_w2 . markov_w1[p
 drafter with its selector's tables set to the Markov head's and its hidden 1, and its anchor row drafting too
 (`sample_from_anchor`): a block of 7 rows gives 7 drafts. `--spec` defaults to 8 when the pack carries it.
 
-## Cards and slots
+## Cards, experts and context
 
-One card (no `gpu-mode`). `--kv fp16` (default) or `int8`; int8 measured at the same KLD. On an RTX 5070 Ti (16 GB), one
-conversation, the largest contexts that start: about 90k tokens with fp16 KV and at least 160k with int8 (the drafter
-pack: about 80k with fp16, under 144k with int8). The weights leave more, but a routed-expert model on the dense stack
-also keeps Q8 copies of its dense matrices for decode windows.
+The routed experts are placed by the experts' tier (`core::ExpertTier`, through `dense::TierExperts`), as the large
+mixtures of experts are:
 
-## Measurements
+- **Everything fits** (a 16 GB card at an ordinary context): every expert lives on the card and nothing else runs, as
+  before the tier (the same tokens and speed).
+- **One card that does not hold them all** (an 8 GB card, or the full context on 16 GB): every expert is pinned in RAM
+  and the card's slots hold copies the tier keeps by use (per-layer LRU, admitted on a second use). A decode window
+  computes the experts it holds; the others go to the CPU pool through a doorbell in mapped memory and come back
+  before the layer's sum. A prompt chunk copies each layer's experts off the card to the card before that layer (two
+  layers' staging buffers, the next under the current one's products), so prompts run every expert on the card. The
+  decode windows then read the dense matrices' Q8_0 blocks rather than Q8 plane copies of them: the copies' room
+  (about the dense weights again) holds experts.
+- **A second card** (`--gpu 0,1 --gpu-mode peer`): it takes homes first, every expert it has room for (`--gpu-share`
+  caps its part); a decode window hands the pairs of its experts to it, which computes them with the main card's
+  kernels; prompts copy them to the main card (through the host on cards without peer-to-peer).
+
+`--kv fp16` (default) or `int8`; int8 measured at the same KLD. With everything on an RTX 5070 Ti (16 GB), one
+conversation, the largest contexts that start are about 90k tokens with fp16 KV and 160k with int8. Past that the tier
+moves experts off the card: the full 524,288-token context starts on the same card with `--kv int8` (7.74 GiB of KV
+beside 75 of 160 experts a layer).
+
+## Measurements## Measurements
 
 RTX 5070 Ti (300 W), Linux, CUDA 13.4, CPU idle, one run each.
 
@@ -86,10 +103,36 @@ Speed, `basalt-bench` (fixtures in `data/bench/minicpm5_moe`) against llama.cpp 
 DSpark's acceptance on the conv, struct and prose fixtures is 43.6%, 98.4% and 41.3%; on the coding prompt 59 of 63
 drafts (llama.cpp, the same drafter: 54 of 58).
 
+### Experts off the card
+
+The same RTX 5070 Ti with a process holding all but 8,151 MiB of it (7.85 GB free, an 8 GB card's room), the CPU a
+Ryzen 5 5600G (6 cores, DDR4, PCIe 3.0), `--max-context 32768`, `basalt-bench`:
+
+| | experts on the main card | prompt 4k | decode conv | struct | prose |
+| --- | --- | --- | --- | --- | --- |
+| RAM | 48 of 160 a layer (70% of lookups) | 4,886 | 118 | 127 | 115 |
+| RAM, DSpark | | 4,298 | 103 | 183 | 107 |
+| a second card (RTX 5060 Ti) holds them | none (all on the second card) | 748 | 119 | 117 | 118 |
+| second card, DSpark | | 747 | 153 | 261 | 141 |
+| llama.cpp Q4_K_M, `-ncmoe 11` (6.5 GB) | 16 of 27 layers' | 1,679 | 86 (tg128) | | |
+
+KLD against the BF16 base: 0.0350 (top-1 90.9%) with RAM, 0.0351 (91.1%) with the second card, against 0.0344 (91.2%)
+with every expert on the card: the CPU's experts run 8-bit activations and the windows read the Q8_0 blocks. The batch
+and mixed-step checks pass with experts off the card (`--diag-tier-frozen`). With experts in RAM a DSpark window's 8
+rows read about 54 experts a layer, so drafting pays only on structured output there (`--spec 0` turns it off).
+
+The full context on one 16 GB card (`--max-context 524288 --kv int8`, 75 of 160 experts a layer on the card): a
+131,071-token prompt in 66 s, then 83 tok/s; a 519,999-token prompt (wikitext and this repository's source) in 1,000 s,
+then 40 tok/s with 85% of lookups on the card.
+
 ## Open
 
 - The reference: a GPU-computed base (BF16 weights, FP32 sums, the two cards) would take the reference's own error out
   of the KLD.
 - Throughput with many conversations at once is not measured yet.
-- Context: dropping the decode windows' Q8 copies of the dense matrices would leave about 1 GiB more for KV.
+- Experts off the card: a prompt stages every expert off the card, whether its chunk routes to it or not (a short prompt
+  pays the full staging, ~0.3 s at 85 experts a layer over PCIe 3.0); with a second card, prompts copy its experts
+  through the host. Computing a prompt's second-card share there (the tier's prompt shares) is not wired.
+- A shipped routing profile (`--expert-profile`) would seed the card's copies; they start from the tier's default order.
+- Qwen3.6-35B-A3B could run on the same path (`Variant::tier`); not enabled or measured.
 - DSpark's confidence head (an early stop on a block) is not used.
