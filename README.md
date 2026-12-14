@@ -1,6 +1,15 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/fork-banner-dark.png"><img src="assets/fork-banner-light.png" alt="This fork on one RTX 5070 Ti. SenseNova-Loop-9B: prefill 4.4K tok/s; generation with DFlash 2 at 170, 254 and 142 tok/s for 49, 4,757 and 21,851-token prompts; SenseNova's own figure 268 tok/s on 4x H800. LFM3-VL-2B: prefill 30.0K and 26.7K tok/s at 4K and 16K tokens and generation 331 tok/s, against llama.cpp's 29.7K, 27.0K and 337. Photo test, 76 pictures, 16 requests at once: LFM3-VL-2B 32.9 images/s on Basalt and 16.3 on llama.cpp, SenseNova-Loop-9B 4.2 on Basalt" width="800"></picture></p>
 
-> **basalt-small:** this fork adds [SenseNova-Loop-9B](https://github.com/OpenSenseNova/SenseNova-Loop) with its DFlash 2 drafter, LiquidAI's [LFM3](https://huggingface.co/LiquidAI/LFM3-VL-2B) family (VL-2B, 1.7B, Omni-2B, Audio-2B), and openbmb's [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) with its DSpark drafter, to Basalt. What it runs, how to build and convert, and what it changes: [FORK.md](FORK.md). The rest of this README is Basalt's own.
+> **basalt-small** is Basalt plus three model families, run with the same `basalt serve` and APIs. Basalt's own models run
+> as upstream's, and Qwen3.6-35B-A3B also starts on a 16 GB card (its experts in RAM, `--spec 0`). No packs are published: convert them from the checkpoints. How, and what the fork changes: [FORK.md](FORK.md).
+>
+> | Model | What it is | Pack | Drafter | Runs on | Guide |
+> | --- | --- | --- | --- | --- | --- |
+> | [SenseNova-Loop-9B](https://github.com/OpenSenseNova/SenseNova-Loop) | dense 9B, middle layers run twice | Q8_0, 12.0 GiB | DFlash 2 | one 16 GB card | [sensenova-loop](docs/models/sensenova-loop.md) |
+> | [LFM3](https://huggingface.co/LiquidAI/LFM3-VL-2B) VL-2B, 1.7B, Omni-2B, Audio-2B | small hybrid (convolution + attention); images and video on VL, images on Omni | Q8_0, 2.3-2.6 GiB | - | one card | [lfm3-vl](docs/models/lfm3-vl.md) |
+> | [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | mixture of experts, 2.5B active | NVFP4, 9.3 GiB | DSpark | one 16 GB card whole; 8 GB cards or the full 512k context with experts in RAM or on a second card | [minicpm5](docs/models/minicpm5.md) |
+>
+> The rest of this README is Basalt's own.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
