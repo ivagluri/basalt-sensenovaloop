@@ -7,7 +7,7 @@ its maintainers. The model's own project, with its code, architecture and evalua
 [OpenSenseNova/SenseNova-Loop](https://github.com/OpenSenseNova/SenseNova-Loop).
 
 It also adds LiquidAI's LFM3 family: [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) with images and video, and
-LFM3-1.7B, Omni-2B and Audio-2B (the last two as language models; there is no audio input or output). See LFM3-VL-2B below.
+LFM3-1.7B, Omni-2B and Audio-2B (Omni with images and video; neither reads or writes audio). See LFM3-VL-2B below.
 And openbmb's [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B), a mixture of experts, with its DSpark
 drafter. See MiniCPM5 below.
 
@@ -23,7 +23,7 @@ With `--drafter`, the pack carries the official DFlash 2 drafter: 157 tokens/s a
 after a 4,757-token one, against 46 without drafting.
 
 **LFM3-VL-2B** (branch `lfm3`, with LFM3-1.7B, LFM3-Omni-2B and LFM3-Audio-2B as language models on the same engine
-model, Omni with images too): LiquidAI's small vision-language model, with text, images and video on one card. It
+model, Omni with images and video too): LiquidAI's small vision-language model, with text, images and video on one card. It
 adds gated short convolutions, sliding-window attention and sandwich norms to the dense stack, and an `lfm3_vl` tower to the
 vision encoder. Its greedy text and image descriptions match the checkpoint's reference. With 16 conversations at once it
 reads the 76-image photo test at 32.1 images/s on an RTX 5070 Ti (llama.cpp: 16.3 on the same card); one stream reads
