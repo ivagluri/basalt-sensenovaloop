@@ -31,7 +31,8 @@ prompts and decodes at about llama.cpp's speed. Guide:
 [docs/models/lfm3-vl.md](docs/models/lfm3-vl.md).
 
 **MiniCPM5-15B-A2.5B** (branch `minicpm5`): openbmb's 15B mixture of experts (2.5B used a token), text, on one 16 GB card
-with NVFP4 experts (8.8 GiB pack). Its KL divergence against the BF16 checkpoint is 0.034, against llama.cpp's Q8_0 at
+with NVFP4 experts (8.8 GiB pack), or with its experts in RAM or on a second card where the card holds less (an 8 GB card
+decodes at about 120 tokens/s; the full 524,288-token context runs on one 16 GB card). Its KL divergence against the BF16 checkpoint is 0.034, against llama.cpp's Q8_0 at
 0.031 and Q4_K_M at 0.063. On an RTX 5070 Ti it reads a 4K prompt at 14.9K tokens/s and decodes at 296 tokens/s
 (llama.cpp Q4_K_M: 9.5K and 263); with openbmb's DSpark drafter 384, 895 and 363 tokens/s on the conversation, JSON and
 essay fixtures (llama.cpp with the same drafter: 167, 530 and 146). Guide: [docs/models/minicpm5.md](docs/models/minicpm5.md).
@@ -87,6 +88,12 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   tile within `moe::group`'s 32,768 pairs (top-16), and a block drafter that drafts from its anchor row with a Markov
   head as its selector (DSpark); the tokenizer's `glm4` split after digit runs (`pretok_glm4_digits`); a tool grammar for
   calls with nothing around them. Each is off for the models above.
+- MiniCPM5's experts off the card (`include/basalt/dense/tier.hpp`, `src/dense/tier.cpp`, `src/kernels/cuda/dense_ops_tier.cuh`):
+  a routed layer of the dense stack may take its experts from `core::ExpertTier` (Gemma 4's doorbell hand-off for decode
+  windows, the CPU pool and a second card computing the rest; prompts stage them on the card), opted into by
+  `qwen35::Variant::tier`; with the experts not all on the card the decode windows drop their Q8 planes of the dense
+  matrices for expert room (`Options::expert_planes`). Without a tier nothing changes: 13 packs' greedy ids are the
+  same as before it.
 
 ## Licences and credits
 
