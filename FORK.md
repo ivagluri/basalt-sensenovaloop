@@ -37,6 +37,10 @@ decodes at about 120 tokens/s; the full 524,288-token context runs on one 16 GB 
 (llama.cpp Q4_K_M: 9.5K and 263); with openbmb's DSpark drafter 384, 895 and 363 tokens/s on the conversation, JSON and
 essay fixtures (llama.cpp with the same drafter: 167, 530 and 146). Guide: [docs/models/minicpm5.md](docs/models/minicpm5.md).
 
+**[Nanbeige 4.3 and 4.2 3B](docs/models/nanbeige.md)** are experimental text targets on one card. The dense stack
+runs all 22 layers twice with a shared RMSNorm between passes and separate KV cells per visit. The converter offers
+a Q8_0 control and NVFP4 candidates. GPU execution and quality against BF16 remain unverified.
+
 ## Quick start
 
 ```sh

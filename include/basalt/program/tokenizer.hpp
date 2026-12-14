@@ -14,6 +14,13 @@
 
 namespace basalt::program {
 
+namespace tokenizer {
+inline void whole_span(const char*, size_t size, std::vector<size_t>& ends) {
+    ends.clear();
+    if (size > 0) ends.push_back(size);
+}
+}  // namespace tokenizer
+
 class Tokenizer {
 public:
     /// A byte range of the text in which special-token literals stay ordinary text.
@@ -38,7 +45,7 @@ public:
     /// SentencePiece's BPE (Hugging Face BPE with byte_fallback after a space -> U+2581 normalizer): a piece starts as its
     /// characters, a character that is no vocabulary entry as its bytes' byte-fallback tokens (type 6), and U+2581 in the
     /// text is a space. The tables then spell the space mark as a space. Set before load().
-    void set_sentencepiece(bool on) { spm_ = on; }
+    void set_sentencepiece(bool on, bool prefix_space = false) { spm_ = on; prefix_space_ = prefix_space; }
 
     bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
     bool loaded() const { return !raw_.empty(); }
@@ -109,7 +116,7 @@ private:
 
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;
-    bool spm_ = false;
+    bool spm_ = false, prefix_space_ = false;
     std::unordered_map<std::string_view, int32_t> chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
     std::unordered_map<std::string_view, int32_t> whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
     // scratch for the pre-tokenizer and the merger, kept between calls

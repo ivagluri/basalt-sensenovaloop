@@ -52,6 +52,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     if (taps)
         while (next_target < taps->target_layers.size() && taps->target_layers[next_target] < l0) ++next_target;
     for (int il = l0; il < l1; ++il) {
+        if (il == g.norm_before) loop_norm(g, w, residual(m.cs), m.cs.xn, T, s);
         const Layer& L = w.layers[(size_t) g.layer_of(il)];
         // a layer with hyper-connections runs whole: its streams close only at their last layer
         const bool unread = il == g.n_layers - 1 && !last_read && !L.hc.attn_w;

@@ -366,6 +366,12 @@ void sentencepiece() {
         CHECK(ids == spm_ref(big));
     }
 
+    t.set_sentencepiece(true, true);
+    CHECK(t.encode("ab", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{270}));
+    CHECK(t.encode(" ab", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{270}));
+    CHECK(t.encode("qa", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{274, 257}));
+    CHECK(t.encode("aqa", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{269, 274, 257}));
+
     // SentencePiece vocabulary without a space (" ") token: literal " " uses <0x20>, U+2581 falls back to 3 bytes
     std::string v_ns = "{", ty_ns = "[";
     for (int b = 0; b < 256; ++b) {
@@ -624,7 +630,9 @@ int parity(const std::string& dir, const std::string& golden) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
         return 1;
     }
-    t.set_pretokenize(pre);
+    const bool metaspace = cfg.find("\"pre\": \"metaspace\"") != std::string::npos;
+    t.set_pretokenize(metaspace ? basalt::program::tokenizer::whole_span : pre);
+    t.set_sentencepiece(metaspace, metaspace);
     t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
@@ -688,6 +696,7 @@ int parity(const std::string& dir, const std::string& golden) {
         const bool ok = t.encode(text, special != 0, plain, cuts, got, err);
         std::string back;
         for (int32_t id : got) back += t.token_bytes(id);
+        if (metaspace && !text.starts_with(" ") && back.starts_with(" ")) back.erase(0, 1);
         if (!ok || got != want || back != text) {
             ++bad;
             size_t d = 0;

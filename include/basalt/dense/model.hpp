@@ -179,6 +179,24 @@ struct Geometry {
     /// weights it runs (Weights::layers holds the stored layers).  Each visit keeps its own cells and recurrent state.
     /// Empty: visit il runs layer il.
     std::vector<int> physical;
+    int norm_before = -1;   ///< apply the shared output norm before this visit
+    bool gated_attention = true;   ///< query projection carries a sigmoid gate per value
+    /// Expand a validated range of stored layers into visits. Each visit owns its cache.
+    void repeat_layers(int first, int end, int passes) {
+        const auto stored = kinds;
+        physical.clear();
+        kinds.clear();
+        const auto append = [&](int begin, int limit) {
+            for (int i = begin; i < limit; ++i) {
+                physical.push_back(i);
+                kinds.push_back(stored[(size_t) i]);
+            }
+        };
+        append(0, first);
+        for (int pass = 0; pass < passes; ++pass) append(first, end);
+        append(end, (int) stored.size());
+        n_layers = (int) physical.size();
+    }
     int layer_of(int il) const { return physical.empty() ? il : physical[(size_t) il]; }
     /// The stored layers (Weights::layers' size), and the kind of stored layer `p`.
     int stored_layers() const;

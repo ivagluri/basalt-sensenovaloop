@@ -53,7 +53,6 @@ ARCH = "gemma4"
 TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
 NVFP4 = 40
 MXFP8 = 46
-BYTE = 6                      # llama.cpp's token type of a byte-fallback token
 ROWS_PER_JOB = 4096
 FP4_ROWS_PER_JOB = 512        # an NVFP4 job's rows (its scale search holds several float32 copies of them)
 FP4_K = 256                   # the prompt's FP4 products take K in multiples of 256
@@ -438,87 +437,8 @@ def _job(args):
 
 
 # ------------------------------------------------------------------ tokenizer
-def _byte_spelling():
-    """GPT-2's byte alphabet: a printable byte stands for itself, the others for U+0100 upward in byte order."""
-    out, nxt = {}, 256
-    for b in range(256):
-        plain = 33 <= b <= 126 or 161 <= b <= 172 or 174 <= b <= 255
-        out[b] = chr(b) if plain else chr(nxt)
-        if not plain:
-            nxt += 1
-    return out
-
-
 def tokenizer_kv(ck: C.Checkpoint) -> dict:
-    """The checkpoint's SentencePiece-style BPE (normalizer: space -> U+2581, byte fallback) as the engine's BPE tables:
-    a token's bytes are its text with U+2581 as a space, spelled in GPT-2's byte alphabet; a byte-fallback token keeps
-    its `<0xNN>` text and type 6 (the engine reads it as that byte). The engine starts a piece from its characters (a byte-fallback token
-    for a character the vocabulary lacks) and merges by rank, as the checkpoint's tokenizer does."""
-    d = ck.dir
-    tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
-    tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
-    model = tj.get("model", {})
-    if model.get("type") != "BPE" or not model.get("byte_fallback"):
-        raise S.ConvertError("tokenizer.json: not a BPE model with byte fallback")
-    norm = tj.get("normalizer") or {}
-    if norm.get("type") != "Replace" or norm.get("pattern", {}).get("String") != " " or norm.get("content") != "▁":
-        raise S.ConvertError("tokenizer.json: the normalizer is not the space -> U+2581 replace")
-    pre = tj.get("pre_tokenizer") or {}
-    if pre and not (pre.get("type") == "Split" and pre.get("pattern", {}).get("String") == " "):
-        raise S.ConvertError("tokenizer.json: a pre-tokenizer other than the split on spaces (a no-op after the normalizer)")
-    n_vocab = int(ck.text["vocab_size"])
-    spell = _byte_spelling()
-    vocab = model["vocab"]
-    rev = {int(i): t for t, i in vocab.items()}
-    added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
-    if max(rev) >= n_vocab:
-        raise S.ConvertError(f"tokenizer.json: id {max(rev)} is beyond the vocabulary of {n_vocab}")
-    tokens, types, raw_of = [], [], {}
-    seen = {}
-    for i in range(n_vocab):
-        if i in added:
-            tokens.append(added[i]["content"])
-            types.append(C.CONTROL if added[i].get("special") else C.USER_DEFINED)
-            continue
-        if i not in rev:
-            tokens.append(f"[PAD{i}]")
-            types.append(C.UNUSED)
-            continue
-        t = rev[i]
-        m = re.fullmatch(r"<0x([0-9A-F]{2})>", t)
-        raw = bytes([int(m.group(1), 16)]) if m else t.replace("▁", " ").encode("utf-8")
-        s = "".join(spell[b] for b in raw)
-        if not m:
-            if s in seen:
-                raise S.ConvertError(f"tokenizer.json: tokens {seen[s]} and {i} have the same bytes")
-            seen[s] = i
-        raw_of[t] = s
-        tokens.append(t if m else s)   # a byte-fallback token keeps its <0xNN> text (its byte spells a character's)
-        types.append(BYTE if m else C.NORMAL)
-    merges = []
-    for mg in model["merges"]:
-        a, b = mg if isinstance(mg, list) else mg.split(" ")
-        if a not in raw_of or b not in raw_of or (a + b) not in raw_of:
-            raise S.ConvertError(f"tokenizer.json: merge {a!r} {b!r} outside the vocabulary")
-        merges.append(raw_of[a] + " " + raw_of[b])
-
-    def token_id(key):
-        v = tcfg.get(key)
-        v = v.get("content") if isinstance(v, dict) else v
-        return tokens.index(v) if v in tokens[:1024] else None
-
-    kv = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": ARCH, "tokenizer.ggml.tokens": tokens,
-          "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": merges}
-    for k, key in (("eos", "eos_token"), ("padding", "pad_token"), ("bos", "bos_token")):
-        v = token_id(key)
-        if v is not None:
-            kv[f"tokenizer.ggml.{k}_token_id"] = int(v)
-    kv["tokenizer.ggml.add_bos_token"] = False   # the chat template writes <bos>
-    tpl = d / "chat_template.jinja"
-    template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
-    if template:
-        kv["tokenizer.chat_template"] = template
-    return kv
+    return C.sentencepiece_kv(ck, ARCH)
 
 
 # ------------------------------------------------------------------ metadata

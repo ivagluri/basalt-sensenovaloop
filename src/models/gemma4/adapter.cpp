@@ -7,6 +7,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/program/tokenizer.hpp"
 #include "models/gemma4/meta.hpp"
 #include "models/gemma4/model.hpp"
 
@@ -15,13 +16,6 @@
 
 namespace basalt::models::gemma4 {
 namespace {
-
-// The checkpoint's tokenizer has no pre-tokenizer (its split on spaces runs after the normalizer has replaced them): a
-// span between special tokens is one piece.
-void pretok_gemma4(const char*, size_t size, std::vector<size_t>& ends) {
-    ends.clear();
-    if (size > 0) ends.push_back(size);
-}
 
 class Adapter final : public model::ModelAdapter {
 public:
@@ -62,7 +56,7 @@ public:
     PreTokenizer pretokenizer() const override {
         PreTokenizer p;
         p.name = "gemma4";
-        p.split = pretok_gemma4;
+        p.split = program::tokenizer::whole_span;
         p.sentencepiece = true;
         return p;
     }
