@@ -22,7 +22,7 @@ decoding without drafting, 71 to 106 with MTP); numbers in the [model guide](doc
 With `--drafter`, the pack carries the official DFlash 2 drafter: 157 tokens/s after a short coding prompt and 225
 after a 4,757-token one, against 46 without drafting.
 
-**LFM3-VL-2B** (branch `lfm3`, with LFM3-1.7B, LFM3-Omni-2B and LFM3-Audio-2B as language models on the same engine
+**LFM3-VL-2B** (with LFM3-1.7B, LFM3-Omni-2B and LFM3-Audio-2B as language models on the same engine
 model, Omni with images and video too): LiquidAI's small vision-language model, with text, images and video on one card. It
 adds gated short convolutions, sliding-window attention and sandwich norms to the dense stack, and an `lfm3_vl` tower to the
 vision encoder. Its greedy text and image descriptions match the checkpoint's reference. With 16 conversations at once it
@@ -30,7 +30,7 @@ reads the 76-image photo test at 32.1 images/s on an RTX 5070 Ti (llama.cpp: 16.
 prompts and decodes at about llama.cpp's speed. Guide:
 [docs/models/lfm3-vl.md](docs/models/lfm3-vl.md).
 
-**MiniCPM5-15B-A2.5B** (branch `minicpm5`): openbmb's 15B mixture of experts (2.5B used a token), text, on one 16 GB card
+**MiniCPM5-15B-A2.5B**: openbmb's 15B mixture of experts (2.5B used a token), text, on one 16 GB card
 with NVFP4 experts (8.8 GiB pack), or with its experts in RAM or on a second card where the card holds less (an 8 GB card
 decodes at about 120 tokens/s; the full 524,288-token context runs on one 16 GB card). Its KL divergence against the BF16 checkpoint is 0.034, against llama.cpp's Q8_0 at
 0.031 and Q4_K_M at 0.063. On an RTX 5070 Ti it reads a 4K prompt at 14.9K tokens/s and decodes at 296 tokens/s
