@@ -79,9 +79,12 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const int head = is_q ? j : j - n_head;
     const float x = is_q ? ldf(q_full + (t * n_head + head) * q_stride + d) : ldf(k + (t * n_kv + head) * HDW + d);
     float y = x;
-    if (q_norm != nullptr) {   // the same for the whole launch (no q/k norm: both null), so block_sum's barrier holds
+    // this head's norm (null: none, a model without q/k norms); a block is one head, so block_sum's barrier is uniform.
+    // A launch of keys alone (a drafter's context) passes k_norm with no queries and a null q_norm.
+    const float* nw = is_q ? q_norm : k_norm;
+    if (nw != nullptr) {
         const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
-        y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+        y = x * inv * nw[d];
     }
     const int half = rope.rot / 2;
     xs[d] = y;
