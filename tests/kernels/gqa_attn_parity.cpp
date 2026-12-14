@@ -24,9 +24,10 @@ int main(int argc, char** argv) {
     // ---- attn_qk_prepare: q/k norm, partial rope with M-RoPE axes, cache write; unscaled, then under YaRN x2 past the
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin
     // times 0.1 ln(factor) + 1), the angle rounded as the kernel takes it (fp32 position times fp32 frequency); then a
-    // zero-tail partial rotary (RopeSpec::angles, LFM3's: pairs from `angles` on keep frequency 0, unturned)
-    for (const int mode : {0, 1, 2}) {
-        const bool yarn = mode == 1, tail = mode == 2;
+    // zero-tail partial rotary (RopeSpec::angles, LFM3's: pairs from `angles` on keep frequency 0, unturned); then no q/k
+    // norm (both null: the heads as projected, rotated)
+    for (const int mode : {0, 1, 2, 3}) {
+        const bool yarn = mode == 1, tail = mode == 2, bare = mode == 3;
         const int T = 3;
         std::vector<float> qf((size_t) T * NH * 2 * HD), k((size_t) T * NKV * HD), v(k.size()), qn(HD), kn(HD);
         for (auto& x : qf) x = nd(rng);
@@ -74,7 +75,8 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(d_qn, qn.data(), HD * 4, cudaMemcpyHostToDevice), "copy");
         ck(cudaMemcpy(d_kn, kn.data(), HD * 4, cudaMemcpyHostToDevice), "copy");
         ck(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "copy");
-        basalt::kernels::attn_qk_prepare(d_qf, d_k, d_v, d_qn, d_kn, 1e-6f, rope, d_pos, T, NH, NKV, d_qo, d_kc, d_vc, cell0, nullptr);
+        basalt::kernels::attn_qk_prepare(d_qf, d_k, d_v, bare ? nullptr : d_qn, bare ? nullptr : d_kn, 1e-6f, rope, d_pos, T, NH,
+                                         NKV, d_qo, d_kc, d_vc, cell0, nullptr);
         std::vector<float> qo((size_t) T * NH * HD);
         std::vector<uint16_t> kc((size_t) (cell0 + T) * NKV * HD);
         ck(cudaMemcpy(qo.data(), d_qo, qo.size() * 4, cudaMemcpyDeviceToHost), "copy");
@@ -89,7 +91,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < HD; ++i) ss += (double) x[i] * x[i];
                 const double inv = 1.0 / std::sqrt(ss / HD + 1e-6);
                 std::vector<double> y(HD);
-                for (int i = 0; i < HD; ++i) y[(size_t) i] = x[i] * inv * w[i];
+                for (int i = 0; i < HD; ++i) y[(size_t) i] = bare ? (double) x[i] : x[i] * inv * w[i];
                 std::vector<double> r = y;
                 for (int i = 0; i < ROT / 2; ++i) {
                     const int32_t p = pos[(size_t) t * 3 + rope.axis[i]];
@@ -103,7 +105,7 @@ int main(int argc, char** argv) {
                     else ek.add(h2f(kc[(((size_t) cell0 + t) * NKV + (j - NH)) * HD + i]), r[(size_t) i]);
                 }
             }
-        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : tail ? " (zero-tail partial rotary)" : "",
+        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : tail ? " (zero-tail partial rotary)" : bare ? " (no q/k norm)" : "",
                     eq.abs, eq.rel, ek.abs, ek.rel);
         if (eq.abs > 1e-3 || ek.rel > 2e-3) ++fails;
     }

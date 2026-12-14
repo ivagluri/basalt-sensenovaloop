@@ -12,6 +12,7 @@
 #include "basalt/kernels/short_conv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -391,14 +392,21 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
-    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
+    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + (g.moe_shared_gate ? 1 : 0);
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
+    const float* sgate = g.moe_shared_gate ? ms.logits + E : nullptr;   // null: the shared expert added ungated
+    kernels::RouterArgs ra;   // a sigmoid router's choice (Geometry::moe_sigmoid): the logits are [n][E]
+    ra.n_expert = E;
+    ra.k = K;
+    ra.weight_scale = g.moe_scale;
+    ra.gate = kernels::RouterGate::Sigmoid;
     for (int t0 = 0; t0 < T; t0 += kMoeTile) {
         const int n = std::min(kMoeTile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
-        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
+        if (g.moe_sigmoid) kernels::router_select(ms.logits, L.router_bias, n, ra, ms.idx, ms.wgt, s);
+        else kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
         if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
@@ -441,14 +449,14 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             d.ld_dst = H;
             fp4::run(d, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, sgate, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, sgate, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
     }
 }
@@ -463,14 +471,14 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         win_out(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), L.post_ffn_norm, T, s);
         return;
     }
-    if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
+    if (g.moe_experts > 0 && L.experts) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
         const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
         cudaEventRecord(m.ffn_fork, s);
         cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
         {
             kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
             prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
-            prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+            prod(m, L.down, wact(m, b.h, L.down.type, L.down.cols, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
         moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
@@ -742,14 +750,15 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         chunk_out(m, L.down, b.h, g.n_ff, L.post_ffn_norm, T, s);
         return;
     }
-    if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
+    if (g.moe_experts > 0 && L.experts) {   // the shared expert's product into tmp, then the routed experts and the gated sum
+        const int F = (int) L.down.cols;   // the shared expert's width (Geometry::shared_ff)
         kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
         chunk_act(m, b.xn, L.gate.type, H, T, s);
         gemm(m, L.gate, b.g, T, s);
         if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
         gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
-        chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
+        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, F, F, s);
+        chunk_act(m, b.h, L.down.type, F, T, s);
         gemm(m, L.down, b.tmp, T, s);
         if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);

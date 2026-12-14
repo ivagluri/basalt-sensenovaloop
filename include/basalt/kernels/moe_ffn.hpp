@@ -1,6 +1,6 @@
 // include/basalt/kernels/moe_ffn.hpp - the routed-expert FFN of a dense-stack layer: a softmax router picks `n_used` of
-// `n_expert` SwiGLU experts per token, a shared expert (an ordinary FFN the caller runs) is gated by a sigmoid, and the
-// layer's output joins the BF16 residual.
+// `n_expert` SwiGLU experts per token (or the caller's own choice, as kernels::router_select's), a shared expert (an
+// ordinary FFN the caller runs) is gated by a sigmoid or added as it is, and the layer's output joins the BF16 residual.
 //
 // An expert is one blob [gate | up | down] of NVFP4 blocks (64 values in 36 bytes: four UE4M3 group scales, then 32 code
 // bytes where group s keeps value j in the low nibble of byte 8 s + j and value j + 8 in the high one) and an FP32 tail
@@ -85,7 +85,7 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
 void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, uint16_t* xh, uint16_t* h, float* y, void* stream);
 
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
-/// rounded once.
+/// rounded once; `sgate` null: the shared expert ungated (a gate of 1).
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,
              int hidden, void* stream);
 
