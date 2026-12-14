@@ -63,7 +63,7 @@ class MiniCPM5DialectTest(unittest.TestCase):
     def test_reasoning_and_answer(self):
         for step in (None, 1, 3):
             r = run("Let me think.\n</think>\n\nThe answer is 4.", step=step)
-            self.assertEqual((r["reasoning"], r["content"], r["calls"]), ("Let me think.\n", "\n\nThe answer is 4.", []))
+            self.assertEqual((r["reasoning"], r["content"], r["calls"]), ("Let me think.\n", "The answer is 4.", []))
         r = run("Just text.", thinking=False)
         self.assertEqual((r["reasoning"], r["content"]), ("", "Just text."))
 
@@ -75,7 +75,7 @@ class MiniCPM5DialectTest(unittest.TestCase):
             with self.subTest(step=step):
                 r = run(reply, step=step)
                 self.assertEqual(r["reasoning"], "Plan.\n")
-                self.assertEqual(r["content"].strip(), "Running it.")
+                self.assertEqual(r["content"], "Running it.")
                 self.assertEqual(r["calls"], [("bash", {"command": "ls -la\n| head", "timeout": 5, "env": {"A": "1"}}),
                                               ("bash", {"command": "pwd"})])
                 self.assertEqual(json.loads("[" + r["args"].replace("}{", "},{") + "]"),
