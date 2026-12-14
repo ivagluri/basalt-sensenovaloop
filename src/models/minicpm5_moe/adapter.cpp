@@ -6,7 +6,8 @@
 //   - the pre-tokenizer is minicpm5 (llama.cpp's LLAMA_VOCAB_PRE_TYPE_MINICPM5): digit runs isolated three at a time,
 //     then the glm4 split, without ignore_merges
 //   - tools: <function name="N"><param name="P">V</param></function>, a text value in CDATA, no wrapper around a call
-//   - up to 64 running requests; one card
+//   - up to 64 running requests; the routed experts on the card, in pinned RAM and on a second card (gpu-mode peer)
+//     where core::ExpertTier places them (dense::TierExperts)
 //   - drafting: openbmb's DSpark drafter when the pack carries it (dflash.*), windows of 8 by default
 #include "models/minicpm5_moe/adapter.hpp"
 
@@ -25,8 +26,8 @@ const qwen35::Variant kVariant = [] {
     v.arch = kArch;
     v.pretok = {"minicpm5", program::tokenizer::pretok_glm4_digits, false};
     v.mtp_spec = 0;
-    v.one_card = true;
     v.moe = true;
+    v.tier = true;   // the experts where core::ExpertTier keeps them: the card, pinned RAM, a second card (gpu-mode peer)
     v.no_qk_norm = true;
     v.validate = validate_meta;
     v.geometry = pack_geometry;
@@ -67,7 +68,8 @@ public:
     int quality_window() const override { return 0; }
     bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_resident == 0; }
     bool reads_beside(const program::CommonOptions&) const override { return true; }
-    program::GpuModes gpu_modes() const override { return program::GpuModes{0, 0, 0}; }
+    // peer: a second card holds experts (the tier deals them); no layer split
+    program::GpuModes gpu_modes() const override { return program::GpuModes{2, 0, 0}; }
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
         return has_drafter(o.model) ? kDraftSpec : 0;

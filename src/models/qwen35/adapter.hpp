@@ -22,6 +22,9 @@ struct Variant {
     bool one_card = false;                            ///< no gpu-mode peer or split
     const char* projector = "qwen3vl_merger";         ///< the vision/mmproj section's clip.projector_type
     bool decode_planes = false;                       ///< dense::Options::decode_planes
+    /// The routed experts where core::ExpertTier keeps them (dense::TierExperts): the main card's slots, pinned RAM and a
+    /// second card in gpu-mode peer, in place of one allocation on the main card.
+    bool tier = false;
     bool moe = false;                                 ///< routed experts (the qwen35moe layout: experts sections, _shexp tensors)
     bool no_qk_norm = false;                          ///< attention without q/k norms (no attn_q_norm / attn_k_norm)
     std::string (*validate)(const GgufFile&) = nullptr;

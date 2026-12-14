@@ -11,6 +11,9 @@
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/dense/tier.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
@@ -51,7 +54,9 @@ public:
     std::string gpu_report(int card) const override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    model::PeerHooks* peer() const override { return tier_ ? tier_.get() : nullptr; }
 private:
+    bool open_tier(const model::LoadRequest& req, const dense::Geometry& g, uint64_t need, core::LoadPlan& reads, std::string& err);
     bool plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err);
     bool plan_cards(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
                     const model::LoadRequest& req, std::string& err);
@@ -102,6 +107,13 @@ private:
     const Variant* variant_ = nullptr;   // a model on these layers that registers through this adapter (adapter.hpp)
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
+    bool tiered_ = false;                // Variant::tier: the experts in tier_ (each routed layer's Layer::tier_layer)
+    std::unique_ptr<core::ExpertTier> tier_;
+    std::unique_ptr<dense::TierExperts> tier_ex_;
+    float* tier_rows_ = nullptr;         // mapped, portable [kTierPairs][n_embd]: the host's and the second card's rows
+    int tier_fd_ = -1;
+    int stage_experts_ = 0;              // a routed layer's experts a prompt stages on the card at most
+    dense::TierExperts::Spec tier_spec_;
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;
