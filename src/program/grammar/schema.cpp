@@ -472,7 +472,7 @@ const ToolForm& tool_form() { return g_tool_form; }
 
 std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
     const ToolForm& form = tool_form();
-    if (form.call_open.empty()) {
+    if (form.call_open.empty() && form.fn_open.empty()) {   // a form without a wrapper around its calls opens them with fn_open
         err = "tools: this model has no tool-call grammar";
         return "";
     }
@@ -771,7 +771,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
     const std::string call_rule =
-        c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
+        c.add_rule("call", (form.call_open.empty() ? std::string() : literal(form.call_open) + " ") +
+                               (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) +
+                               (form.call_close.empty() ? std::string() : " " + literal(form.call_close)));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
     if (!opt.answer_schema.empty()) {
         c.set_excluded_string_tag("");   // answer JSON is not wrapped in a tool parameter closing tag

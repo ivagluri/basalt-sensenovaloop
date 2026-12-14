@@ -103,6 +103,46 @@ void test_ernie55_tool_form() {
     CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
 }
 
+// A call with no wrapper around it (MiniCPM5's): <function name="N"><param name="P">V</param></function>, a text value
+// in CDATA, others bare; several calls side by side
+void test_wrapperless_tool_form() {
+    ToolForm saved = tool_form();
+    ToolForm f;
+    f.fn_open = "<function name=\"";
+    f.fn_mid = "\">";
+    f.fn_close = "</function>";
+    f.param_open = "<param name=\"";
+    f.param_mid_text = "\"><![CDATA[";
+    f.param_close_text = "]]></param>";
+    f.param_mid_value = "\">";
+    f.param_close = "</param>";
+    f.text_end = "]]>";
+    f.trigger = f.fn_open;
+    set_tool_form(f);
+
+    std::string err;
+    const std::string tools = R"([
+        {"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}},
+        {"name":"ping","parameters":{"type":"object","properties":{}}}
+    ])";
+    const std::string gbnf = tool_call_gbnf(tools, ToolGrammarOptions{}, err);
+    auto g = Grammar::parse(gbnf, err);
+    CHECK(!gbnf.empty() && g && err.empty());
+    if (g) {
+        CHECK(call_ok(g, "<function name=\"bash\"><param name=\"command\"><![CDATA[ls -la\n<x> & y]]></param></function>"));
+        CHECK(call_ok(g, "<function name=\"bash\"><param name=\"command\"><![CDATA[ls]]></param><param name=\"timeout\">30</param></function>"));
+        CHECK(call_ok(g, "<function name=\"ping\"></function>"));
+        CHECK(call_ok(g, "<function name=\"bash\"><param name=\"command\"><![CDATA[pwd]]></param></function>\n<function name=\"ping\"></function>"));
+        CHECK(!pre(g, "<function name=\"bash\"><param name=\"timeout\">x"));   // an integer is digits
+        CHECK(!pre(g, "<tool_call>"));                                              // no wrapper to open
+    }
+    // a form with neither a wrapper nor a function opening has no grammar
+    set_tool_form(ToolForm{});
+    err.clear();
+    CHECK(tool_call_gbnf(tools, ToolGrammarOptions{}, err).empty() && !err.empty());
+    set_tool_form(saved);
+}
+
 void test_shared_block_tool_form() {
     // calls_share_block = true accepts adjacent and newline-separated calls inside one block
     const ToolForm saved = tool_form();
