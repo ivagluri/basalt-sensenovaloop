@@ -162,6 +162,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
 
 #include "dense_ops_attn_prep_entry.cuh"
 #include "dense_ops_candidates_entry.cuh"
+#include "dense_ops_tier.cuh"
 
 namespace basalt::kernels {
 
