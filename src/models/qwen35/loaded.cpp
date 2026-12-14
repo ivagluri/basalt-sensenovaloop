@@ -229,7 +229,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
-    moe_ = is_moe(gg);
+    moe_ = is_moe(gg) || (variant_ && variant_->moe);
     // a looped model or one with hyper-connections: one card (some layers run more than once)
     const bool looped = !g.physical.empty() || g.hc_streams;
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
@@ -607,9 +607,11 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         if (!linear(gg, p + "attn_q", 2 * AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
             !linear(gg, p + "attn_v", KV, H, L.v, err) || !linear(gg, p + "attn_output", H, AQ, L.o, err))
             return false;
-        L.q_norm = floats(gg, p + "attn_q_norm.weight", g.head_dim, err);
-        L.k_norm = floats(gg, p + "attn_k_norm.weight", g.head_dim, err);
-        if (!L.q_norm || !L.k_norm) return false;
+        if (!(variant_ && variant_->no_qk_norm)) {   // a variant without them leaves both null: the kernels skip the norm
+            L.q_norm = floats(gg, p + "attn_q_norm.weight", g.head_dim, err);
+            L.k_norm = floats(gg, p + "attn_k_norm.weight", g.head_dim, err);
+            if (!L.q_norm || !L.k_norm) return false;
+        }
     }
     if (g.hc_streams && il >= g.hc_begin && il < g.hc_end) {   // hyper-connections: per sublayer a router [8][2 H] and its bias
         const int64_t n = (int64_t) kernels::kHc2Coef * 2 * H;
@@ -621,7 +623,7 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         L.hc.enter = il == g.hc_begin;
         L.hc.leave = il == g.hc_end - 1;
     }
-    if (moe_) return moe_ffn(gg, g, p, il, L, err);
+    if (moe_ && il >= g.moe_first) return moe_ffn(gg, g, p, il, L, err);   // the layers before moe_first: a dense FFN
     if (!linear(gg, p + "ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up", g.n_ff, H, L.up, err) ||
         !linear(gg, p + "ffn_down", H, g.n_ff, L.down, err))
         return false;
@@ -632,11 +634,15 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
 // dense stack's gate, up and down), the router with the shared expert's gate as its last row, the layer's experts
 bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err) {
     const int H = g.n_embd;
-    if (!linear(gg, p + "ffn_gate_shexp", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up_shexp", g.n_ff, H, L.up, err) ||
-        !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
+    const int F = g.shared_ff();
+    if (!linear(gg, p + "ffn_gate_shexp", F, H, L.gate, err) || !linear(gg, p + "ffn_up_shexp", F, H, L.up, err) ||
+        !linear(gg, p + "ffn_down_shexp", H, F, L.down, err))
         return false;
-    L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    const int64_t E = g.moe_experts;
+    L.router = g.moe_shared_gate ? bf16_concat(gg, p + "ffn_gate_inp.weight", E * H, p + "ffn_gate_inp_shexp.weight", H, err)
+                                 : bf16(gg, p + "ffn_gate_inp.weight", E * H, err);
+    if (g.moe_sigmoid && !(L.router_bias = floats(gg, p + "exp_probs_b.bias", E, err))) return false;
+    L.experts = experts_dev_ + (uint64_t) (il - g.moe_first) * layer_bytes_;
     return L.router != nullptr;
 }
 
@@ -648,7 +654,7 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
     if (!file.open(path, err)) return false;
     core::model_sources(file, srcs);
     layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
+    const uint64_t main_bytes = layer_bytes_ * (uint64_t) (g.n_layers - g.moe_first), mtp_bytes = mtp ? layer_bytes_ : 0;
     if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
         err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
               std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +

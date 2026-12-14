@@ -113,6 +113,12 @@ std::string Geometry::check() const {
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
         return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
+    if (moe_experts > 0 && moe_sigmoid && (moe_shared_gate || moe_experts % 32 || !(moe_scale > 0.0f)))
+        return "a sigmoid router: its logits alone (no shared expert gate row), experts in 32s, a positive scale";
+    if (moe_experts > 0 && !moe_sigmoid && moe_scale != 1.0f) return "a softmax router's weights are not scaled";
+    if (moe_experts > 0 && (moe_first < 0 || moe_first >= n_layers)) return "the first routed-expert layer is out of range";
+    if (moe_experts > 0 && (moe_shared_ff < 0 || moe_shared_ff > n_ff || moe_shared_ff % 64))
+        return "the shared expert at most the dense FFN's width, in 64-value blocks";
     if (gdn_layers() > 0) {
         if (!kernels::gdn_prompt_supported(gdn_state, gdn_k_heads, gdn_v_heads, gdn_conv)) return "GDN geometry not supported";
         if (!kernels::dec_gdn_rec_supported(n_embd)) return "GDN window kernel not built for this width";

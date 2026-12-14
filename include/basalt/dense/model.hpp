@@ -66,7 +66,8 @@ struct Layer {
     // depthwise causal kernel [n_embd][Geometry::conv_taps] (fp32); out the output projection: out(C * conv(B * x))
     /// Sandwich norms: the mixer's and the FFN's output RMS-normed before it joins the residual (null: added as it is).
     const float *post_mixer_norm = nullptr, *post_ffn_norm = nullptr;
-    // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
+    // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: Geometry::shared_ff() wide); a layer
+    // without experts in a routed-expert model runs it as a dense FFN of its own width (gate.rows)
     Linear gate, up, down;
     /// Two-stream hyper-connections (mHC) around the layer's mixer and FFN, null without: per sublayer an fp32 router
     /// [8][2 n_embd] (pre 2, post 2, mix 2x2 as mix[dst][src]) and its bias [8] (kernels/mhc.hpp, hc2_pre and hc2_merge).
@@ -75,9 +76,10 @@ struct Layer {
         const float *attn_w = nullptr, *attn_b = nullptr, *ffn_w = nullptr, *ffn_b = nullptr;
         bool enter = false, leave = false;
     } hc;
-    // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
-    // blobs (kernels/moe_ffn.hpp)
+    // routed experts: the router's rows then, with Geometry::moe_shared_gate, the shared expert's gate row (bf16
+    // [moe_experts (+ 1)][n_embd]), and the experts' blobs (kernels/moe_ffn.hpp); null experts: a dense layer
     const uint16_t* router = nullptr;
+    const float* router_bias = nullptr;   ///< fp32 [moe_experts]: a sigmoid router's choice bias (Geometry::moe_sigmoid)
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
@@ -137,6 +139,18 @@ struct BlockDrafter {
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
     int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
+    /// The router: false, a softmax over the logits whose top moe_used are renormalised; true, the top moe_used of
+    /// sigmoid(logit) + Layer::router_bias, weighed by their sigmoids normalised to sum 1 (kernels::router_select).
+    /// Either way the weights are then times moe_scale.
+    bool moe_sigmoid = false;
+    float moe_scale = 1.0f;
+    /// The shared expert is gated by a sigmoid of its own router row (false: added as it is, the router then E rows).
+    bool moe_shared_gate = true;
+    /// The shared expert's width (0: n_ff); n_ff is then the dense layers' FFN, the widest.
+    int moe_shared_ff = 0;
+    int shared_ff() const { return moe_shared_ff > 0 ? moe_shared_ff : n_ff; }
+    /// The first layer with routed experts: the layers before it run a dense FFN n_ff wide (Layer::experts null).
+    int moe_first = 0;
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
     /// The sliding-window attention layers' rotary (a layer whose `windows` entry is non-zero); the others take `rope`.

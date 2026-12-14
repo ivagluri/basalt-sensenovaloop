@@ -62,9 +62,11 @@ int main(int argc, char** argv) {
 
     // the shape of each model, by name
     struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; };
-    const Shape shapes[] = {
+    const Shape shapes[] = {   // in the table's order
         {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, ""},      {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, ""},
         {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, ""},   {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, ""},
+        {"SenseNova-Loop-9B", "sensenova_loop", "sensenova_loop", 32, 4096, -1, ""}, {"LFM3-VL-2B", "lfm3", "lfm3", 24, 2048, -1, ""},
+        {"MiniCPM5-15B-A2.5B", "minicpm5_moe", "minicpm5_moe", 28, 2048, 160, ""},
         {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, ""},         {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, ""},
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
@@ -74,7 +76,7 @@ int main(int argc, char** argv) {
     size_t n = 0;
     const ModelShape* table = model_shapes(n);
     check(n == sizeof(shapes) / sizeof(shapes[0]), "one test shape per table entry", std::to_string(n));
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n && i < sizeof(shapes) / sizeof(shapes[0]); ++i) {
         const Shape& s = shapes[i];
         const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts);
         check(id.known && id.model == s.model && id.model == table[i].model && id.community_kv == s.kv, std::string("identifies ") + s.model, id.model);
