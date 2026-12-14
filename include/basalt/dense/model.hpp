@@ -83,6 +83,9 @@ struct Layer {
     const float* router_bias = nullptr;   ///< fp32 [moe_experts]: a sigmoid router's choice bias (Geometry::moe_sigmoid)
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    /// >= 0: the layer's experts are where a TierExperts keeps them (its routed layer tier_layer; `experts` null)
+    int tier_layer = -1;
+    bool routed() const { return experts != nullptr || tier_layer >= 0; }
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -245,6 +248,9 @@ struct Options {
     /// model's dense matrices: about the weights' bytes again in VRAM, decode at the window gemm's speed (prompt chunks
     /// keep reading the blocks through MMQ)
     bool decode_planes = false;
+    /// A routed-expert model's dense matrices as Q8 planes for decode windows (copies, about the dense weights again).
+    /// False: the windows read the Q8_0 blocks, and an expert tier has that room for more experts on the card (dense/tier.hpp).
+    bool expert_planes = true;
     std::string arch;                   ///< the architecture name, for messages
 };
 
@@ -262,6 +268,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// Once the weights have landed (make_model takes them still to be read): the forms decode windows read made from them
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
+class TierExperts;
+/// A model whose routed experts a TierExperts places (Layer::tier_layer): windows and prompt chunks read its tables. Owned
+/// by the caller, which keeps it past the model.
+void attach_tier(Model& m, TierExperts* tier);
+/// Once made: the device bytes its start still takes past `reserve` (the prompt workspaces, the windows' graphs and one
+/// conversation of the whole context from the KV pool), what an expert tier opened now leaves free.
+uint64_t start_room(const Model& m, uint64_t reserve);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
 /// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the

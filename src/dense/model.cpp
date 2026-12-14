@@ -243,6 +243,8 @@ size_t chunk_bytes(const Geometry& g, size_t T, int64_t max_context) {
 
 }  // namespace
 
+void attach_tier(Model& m, TierExperts* tier) { m.tier = tier; }
+
 bool attach_drafter(Model& m, std::string& err) {
     if (m.drafter_steps.empty()) return true;
     void* tmp = nullptr;
@@ -598,13 +600,21 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
+uint64_t pool_spare(const Model& m, uint64_t reserve) {
+    return reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));
+}
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));
+    const uint64_t spare = pool_spare(m, reserve);
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
+
+uint64_t start_room(const Model& m, uint64_t reserve) {
+    const bool mtp = m.o.drafter == Drafter::Mtp;
+    return pool_spare(m, reserve) + session_bytes(m.g, m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, 0, 0) + kSessionGraphs;
+}
 
 std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
     const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values

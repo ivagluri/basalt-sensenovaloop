@@ -3,6 +3,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "basalt/dense/tier.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -179,6 +180,7 @@ public:
     Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
     MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
     MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
+    TierExperts* tier = nullptr;                 // the routed experts' places (Layer::tier_layer), null: Layer::experts
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
     ChunkScratch cs;

@@ -401,6 +401,12 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     ra.weight_scale = g.moe_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
     const int tile = chunk ? moe_tile(g) : kMoeTile;   // a prompt chunk within moe::group's pairs; a decode window as before
+    // experts a tier places: its tables (a window's off the card handed to the host, a prompt's staged on the card first)
+    TierExperts* tier = L.tier_layer >= 0 ? m.tier : nullptr;
+    const int tl = L.tier_layer;
+    const bool off = tier && tier->off_card();
+    const unsigned long long* blobs = tier ? tier->tab(tl) : L.expert_blobs;
+    if (chunk && off) tier->prompt_layer(tl, s);
     for (int t0 = 0; t0 < T; t0 += tile) {
         const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
@@ -415,8 +421,12 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;
-            p.base = L.experts;
-            p.stride = ex.blob;
+            if (tier) {
+                p.blobs = tier->prompt_tab(tl);
+            } else {
+                p.base = L.experts;
+                p.stride = ex.blob;
+            }
             p.blk_off = ms.blk_off;
             p.blocks = fp4::max_blocks(pairs, E);
             p.n = E;
@@ -452,14 +462,17 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, sgate, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            if (off) tier->ring(tl, n, x, ms.idx, s);
+            kernels::moe_plan(ms.idx, n, K, E, blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            if (off) tier->merge(tl, n, ms.idx, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, sgate, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
     }
+    if (chunk && off) tier->prompt_layer_done(tl, s);
 }
 
 static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
@@ -472,7 +485,7 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         win_out(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), L.post_ffn_norm, T, s);
         return;
     }
-    if (g.moe_experts > 0 && L.experts) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
+    if (g.moe_experts > 0 && L.routed()) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
         const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
         cudaEventRecord(m.ffn_fork, s);
         cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
@@ -751,7 +764,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         chunk_out(m, L.down, b.h, g.n_ff, L.post_ffn_norm, T, s);
         return;
     }
-    if (g.moe_experts > 0 && L.experts) {   // the shared expert's product into tmp, then the routed experts and the gated sum
+    if (g.moe_experts > 0 && L.routed()) {   // the shared expert's product into tmp, then the routed experts and the gated sum
         const int F = (int) L.down.cols;   // the shared expert's width (Geometry::shared_ff)
         kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
         chunk_act(m, b.xn, L.gate.type, H, T, s);

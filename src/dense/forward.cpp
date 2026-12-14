@@ -92,6 +92,19 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     };
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
     rec_wait(m, s);
+    if (m.tier && !m.tier->begin_window(s, err)) return false;
+    // the tier's copies go out behind the window's layers, and its choices come back for the next window's lookups
+    struct TierEnd {
+        Model& m;
+        cudaStream_t s;
+        int T;
+        ~TierEnd() {
+            if (m.tier) {
+                m.tier->issue_copies();
+                m.tier->end_window(T, s);
+            }
+        }
+    } tier_end{m, s, T};
     const int32_t bounds[2] = {0, T}, first[2] = {(int32_t) pos, 0};
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
