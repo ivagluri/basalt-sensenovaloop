@@ -142,4 +142,39 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
     }
 }
 
+void pretok_glm4_digits(const char* text, size_t size, std::vector<size_t>& ends) {
+    ends.clear();
+    if (size == 0) return;
+    const uint8_t* s = (const uint8_t*) text;
+    const uint16_t* table = cpt_flag_table();
+    thread_local std::vector<size_t> span;
+    size_t from = 0;   // where the span of non-digits being gathered starts
+    auto flush = [&](size_t to) {   // the glm4 split of [from, to), which holds no digit
+        if (to <= from) return;
+        pretok_glm4(text + from, to - from, span);
+        for (size_t e : span) ends.push_back(from + e);
+    };
+    for (size_t pos = 0; pos < size;) {
+        size_t next = 0;
+        if (!(peek_flags(s, size, table, pos, next) & kNumber)) {
+            pos = next;
+            continue;
+        }
+        flush(pos);
+        int run = 1;   // \p{N}{1,3}, as many pieces as the run takes
+        pos = next;
+        while (pos < size && (peek_flags(s, size, table, pos, next) & kNumber)) {
+            if (run == 3) {
+                ends.push_back(pos);
+                run = 0;
+            }
+            ++run;
+            pos = next;
+        }
+        ends.push_back(pos);
+        from = pos;
+    }
+    flush(size);
+}
+
 }  // namespace basalt::program::tokenizer

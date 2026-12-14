@@ -105,9 +105,16 @@ MISTRAL5_PATTERNS = [
 LFM2_PATTERNS = [
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ]
-PRE_PATTERNS = {"qwen2": [QWEN2_PATTERN], "lfm2": LFM2_PATTERNS, "joyai-llm": JOYAI_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
+# `minicpm5` (MiniCPM5): digit runs isolated three at a time, then a glm4-shaped expression on what lies between (llama.cpp
+# LLAMA_VOCAB_PRE_TYPE_MINICPM5, no ignore_merges); both splits as the checkpoint's tokenizer.json writes them. Whitespace
+# before a number is one piece here, where glm4's single expression leaves its last space apart.
+MINICPM5_PATTERNS = [
+    r"\p{N}{1,3}",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+]
+PRE_PATTERNS = {"qwen2": [QWEN2_PATTERN], "minicpm5": MINICPM5_PATTERNS, "lfm2": LFM2_PATTERNS, "joyai-llm": JOYAI_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
                 "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
-PRE_SOURCES = {"qwen2": "QWEN2", "lfm2": "LFM2", "joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
+PRE_SOURCES = {"qwen2": "QWEN2", "minicpm5": "MINICPM5", "lfm2": "LFM2", "joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
 IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "mistral5", "lfm2"}   # qwen4: the qwen35 split, tiktoken-encoded
