@@ -678,6 +678,8 @@ DRAFTER_LAYER = {
 }
 DRAFTER_GLOBAL = {
     "hidden_norm.weight": ("hidden_norm.weight", "F32"), "norm.weight": ("norm.weight", "F32"),
+    # DSpark's Markov head: logits(i) + markov_w2 . markov_w1[prev], the selector's predecessor / successor tables
+    "markov_head.markov_w1.weight": ("selector.pred", "BF16"), "markov_head.markov_w2.weight": ("selector.succ", "BF16"),
     "candidate_selector.hidden_projection.weight": ("selector.hidden.weight", "BF16"),
     "candidate_selector.predecessor_codebook": ("selector.pred", "BF16"),
     "candidate_selector.successor_codebook": ("selector.succ", "BF16"),
@@ -695,9 +697,20 @@ class Drafter:
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
+        self.dspark = self.config.get("architectures") == ["Qwen3DSparkModel"]
         self.generated = {}
-        if not self.ubtree and self.config.get("architectures") != ["DFlash2DraftModel"]:
-            raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel or Qwen3UBTreeModel")
+        if not self.ubtree and not self.dspark and self.config.get("architectures") != ["DFlash2DraftModel"]:
+            raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel, Qwen3UBTreeModel or Qwen3DSparkModel")
+        if self.dspark:   # DSpark (openbmb's for MiniCPM5): DFlash's layers without convolutions, a Markov head
+            c = self.config
+            if (c.get("projector_type") != "dspark" or c.get("attention_mode", "gqa") != "gqa" or c.get("use_sliding_window")
+                    or c.get("markov_head_type", "vanilla") != "vanilla" or set(c.get("layer_types", [])) != {"full_attention"}):
+                raise S.ConvertError(f"{self.dir}: only the vanilla-Markov DSpark of full-attention layers is converted")
+            if int(c.get("draft_vocab_size", c["vocab_size"])) != int(c["vocab_size"]):
+                raise S.ConvertError(f"{self.dir}: a reduced draft vocabulary")
+            self.config["dflash_config"] = dict(block_size=int(c["block_size"]), mask_token_id=int(c["mask_token_id"]),
+                                                target_layer_ids=list(c["target_layer_ids"]), conv_kernel_size=0,
+                                                conv_group_size=0, selector_rank=int(c["markov_rank"]), selector_top_k=64)
         dc = self.config["dflash_config"]
         if self.ubtree:
             uc = self.config["ubtree_config"]
@@ -718,8 +731,8 @@ class Drafter:
             raise S.ConvertError(f"{self.dir}: target_feature_sources {sources}: the target layers, optionally then final_postnorm")
         self.final_norm = sources is not None and list(sources)[-1:] == ["final_postnorm"]
         types = list(self.config.get("layer_types", []))
-        self.full = [i for i, t in enumerate(types) if t == "full_attention"] if not self.ubtree else []
-        if not self.ubtree and (self.config.get("is_causal") is not False or "sliding_attention" not in types or
+        self.full = [i for i, t in enumerate(types) if t == "full_attention"] if not (self.ubtree or self.dspark) else []
+        if not self.ubtree and not self.dspark and (self.config.get("is_causal") is not False or "sliding_attention" not in types or
                                 not set(types) <= {"sliding_attention", "full_attention"}):
             raise S.ConvertError(f"{self.dir}: only the non-causal drafter of sliding-window (and full-attention) layers is converted")
         n_features = len(targets) + self.final_norm
@@ -751,6 +764,8 @@ class Drafter:
             rule = DRAFTER_LAYER.get(m.group(2)) if m else DRAFTER_GLOBAL.get(k)
             if self.ubtree and k == "ubtree_selector.hidden_projection.weight":
                 rule = ("selector.hidden.weight", "BF16")
+            if self.dspark and k.startswith("confidence_head."):
+                continue   # predicts each draft's acceptance; the engine does not read it
             if rule is None:
                 raise S.ConvertError(f"{self.dir}: drafter tensor {k} has no counterpart")
             if dt != "BF16":
@@ -802,10 +817,12 @@ class Drafter:
         return {A + "block_count": int(c["num_hidden_layers"]), A + "block_size": int(dc["block_size"]),
                 A + "mask_token_id": int(dc["mask_token_id"]), A + "target_layers": [int(x) for x in dc["target_layer_ids"]],
                 **({A + "feature.final_norm": True} if self.final_norm else {}),
+                # DSpark: the anchor's row drafts too (a block of B rows gives B drafts; DFlash's gives B - 1)
+                **({A + "sample_from_anchor": True} if self.dspark else {}),
                 **({A + "full_attention_layers": self.full} if self.full else {}),
                 A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
                 A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"]),
-                A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
+                A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree or self.dspark else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
                 A + "attention.head_count_kv": int(c["num_key_value_heads"]), A + "attention.key_length": int(c["head_dim"]),
                 A + "feed_forward_length": int(c["intermediate_size"]),
                 A + "rope.freq_base": C.f32(c["rope_parameters"]["rope_theta"]), A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"])}
