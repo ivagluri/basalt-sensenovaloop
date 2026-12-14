@@ -6,7 +6,7 @@
 > | Model | What it is | Pack | Drafter | Runs on | Guide |
 > | --- | --- | --- | --- | --- | --- |
 > | [SenseNova-Loop-9B](https://github.com/OpenSenseNova/SenseNova-Loop) | dense 9B, middle layers run twice | Q8_0, 12.0 GiB | DFlash 2 | one 16 GB card | [sensenova-loop](docs/models/sensenova-loop.md) |
-> | [LFM3](https://huggingface.co/LiquidAI/LFM3-VL-2B) VL-2B, 1.7B, Omni-2B, Audio-2B | small hybrid (convolution + attention); images and video on VL, images on Omni | Q8_0, 2.3-2.6 GiB | - | one card | [lfm3-vl](docs/models/lfm3-vl.md) |
+> | [LFM3](https://huggingface.co/LiquidAI/LFM3-VL-2B) VL-2B, 1.7B, Omni-2B, Audio-2B | small hybrid (convolution + attention); images and video on VL and Omni | Q8_0, 2.3-2.6 GiB | - | one card | [lfm3-vl](docs/models/lfm3-vl.md) |
 > | [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | mixture of experts, 2.5B active | NVFP4, 9.3 GiB | DSpark | one 16 GB card whole; 8 GB cards or the full 512k context with experts in RAM or on a second card | [minicpm5](docs/models/minicpm5.md) |
 >
 > The rest of this README is Basalt's own.

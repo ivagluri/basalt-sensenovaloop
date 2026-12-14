@@ -32,7 +32,7 @@ tokenizer), beside other parts. `convert.py --checkpoint` takes each of them as 
 |---|---|---|---|
 | [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) | `model.language_model.*` | text and `vision/mmproj` | text, images, video |
 | [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) | `model.*` (alone) | text, 2.27 GiB | text |
-| [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) | `model.language_model.*` | text and `vision/mmproj`, 2.63 GiB | text, images |
+| [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) | `model.language_model.*` | text and `vision/mmproj`, 2.63 GiB | text, images, video |
 | [LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B) | `lfm.model.*` | text, 2.27 GiB | text |
 
 - Omni's audio encoder, depth decoder and codec, and Audio's, are not converted: Basalt has no audio input or output, so
@@ -44,7 +44,8 @@ tokenizer), beside other parts. `convert.py --checkpoint` takes each of them as 
   no cache; the same script gives the LFM3-VL reference exactly): greedy Q8_0 64 of 64 tokens on a code prompt and 16 of
   16 after a 1,500-token prompt, for each. `--diag-batch-check` and the mixed-step check pass at 4 conversations; tool
   calls parse; Omni describes the 76-picture photo test (14.4 images/s at 16 at once on the 5070 Ti, its answers twice
-  VL-2B's length), its 16-at-once answers the same as one at a time. Omni's video is not checked.
+  VL-2B's length), its 16-at-once answers the same as one at a time. Omni reads video as VL-2B does (the same 388-token clip; its
+  description notes the motion VL-2B's leaves out).
 - LFM3-1.7B on the 5070 Ti decodes and reads prompts as LFM3-VL-2B does (325-331 tok/s; 26,770 t/s at 16,384 tokens).
 
 ## Architecture
