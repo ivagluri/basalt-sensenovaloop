@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<!-- The fork's README banner (assets/fork-banner-dark.png, -light.png). Render each mode at 2x with headless Chrome
+     (body class "dark" or "light" in place of MODE), then crop to 1600 px wide:
+     chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 --window-size=800,900 --screenshot=out.png file -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --page: #f6f7f9; --card: #ffffff; --line: #e2e5ea; --ink: #16181d; --ink2: #4a515c; --ink3: #7d848e;
+    --accent: #c4621d; --bar-other: #7d848e; --track: #f0f2f5;
+  }
+  body.dark {
+    --page: #0d1014; --card: #14171c; --line: #2a2f37; --ink: #eef1f5; --ink2: #b4bbc5; --ink3: #8a929d;
+    --accent: #e47f37; --bar-other: #6b737e; --track: #1b1f25;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--page); width: 800px; padding: 6px; font-family: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 0 27px; }
+  .band { display: grid; grid-template-columns: 296px 1fr 138px; column-gap: 24px; padding: 26px 0 0; }
+  .band + .band, .photo { border-top: 1px solid var(--line); }
+  h1 { font-size: 27px; font-weight: 700; letter-spacing: -0.4px; line-height: 1.1; }
+  h1.small { font-size: 25px; }
+  .sub { color: var(--ink2); font-size: 14px; margin-top: 5px; }
+  .hero { margin-top: 18px; display: flex; align-items: baseline; gap: 9px; color: var(--accent); }
+  .hero b { font-size: 46px; font-weight: 800; letter-spacing: -1.5px; line-height: 1; }
+  .hero span { font-size: 17px; font-weight: 700; }
+  .cap { color: var(--ink2); font-size: 12.5px; margin-top: 7px; }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; font-weight: 500; font-size: 12.5px; color: var(--ink3); padding: 0 0 7px; border-bottom: 1px solid var(--line); }
+  td { font-family: "SF Mono", Menlo, monospace; font-size: 17px; padding: 8px 0 0; white-space: nowrap; }
+  td small { font-family: -apple-system, sans-serif; font-size: 10.5px; color: var(--ink3); margin-left: 3px; }
+  td.lbl { font-family: -apple-system, sans-serif; font-size: 13px; color: var(--ink2); }
+  td.hi { color: var(--accent); }
+  .side { border-left: 1px solid var(--line); padding-left: 16px; }
+  .side .k { font-size: 12.5px; color: var(--ink3); }
+  .side .big { font-size: 27px; font-weight: 800; margin-top: 12px; letter-spacing: -0.5px; }
+  .side .t { font-size: 11.5px; color: var(--ink2); margin-top: 3px; line-height: 1.45; }
+  .side .t.m { color: var(--ink3); }
+  .foot { grid-column: 1 / -1; color: var(--ink3); font-size: 11px; padding: 13px 0 16px; }
+  .photo { padding: 20px 0 0; }
+  .photo .head { display: flex; align-items: baseline; gap: 12px; }
+  .photo .head h2 { font-size: 15px; font-weight: 700; }
+  .photo .head span { color: var(--ink3); font-size: 12.5px; }
+  .bars { margin-top: 12px; display: grid; grid-template-columns: 214px 1fr; row-gap: 7px; align-items: center; }
+  .bars .name { font-size: 13px; color: var(--ink2); }
+  .bars .name b { color: var(--ink); font-weight: 600; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .bar { height: 14px; border-radius: 0 4px 4px 0; background: var(--bar-other); }
+  .bar.b { background: var(--accent); }
+  .row .v { font-family: "SF Mono", Menlo, monospace; font-size: 15px; white-space: nowrap; }
+  .row .v small { font-family: -apple-system, sans-serif; font-size: 10.5px; color: var(--ink3); margin-left: 3px; }
+  .row .o { font-size: 11px; color: var(--ink3); white-space: nowrap; }
+  .axis { grid-column: 2; border-top: 1px solid var(--line); margin-top: 2px; display: flex; justify-content: space-between; font-size: 10px; color: var(--ink3); padding-top: 3px; width: 330px; }
+</style>
+</head>
+<body class="MODE">
+<div class="card">
+
+  <div class="band">
+    <div>
+      <h1>SenseNova-Loop-9B</h1>
+      <div class="sub">on Basalt · one RTX 5070 Ti, 16 GB</div>
+      <div class="hero"><b>254</b><span>tok/s</span></div>
+      <div class="cap">generation with DFlash 2, 4.7K-token prompt</div>
+    </div>
+    <div>
+      <table>
+        <tr><th>prompt</th><th>prefill</th><th>generate</th></tr>
+        <tr><td>49</td><td>—</td><td>170<small>tok/s</small></td></tr>
+        <tr><td>4,757</td><td>4.4K<small>tok/s</small></td><td class="hi">254<small>tok/s</small></td></tr>
+        <tr><td>21,851</td><td>4.2K<small>tok/s</small></td><td>142<small>tok/s</small></td></tr>
+      </table>
+    </div>
+    <div class="side">
+      <div class="k">SenseNova's own</div>
+      <div class="big">268</div>
+      <div class="t">tok/s with DFlash 2<br>4× H800 · temp 1.0</div>
+      <div class="t m">126 without drafting</div>
+    </div>
+    <div class="foot">Q8_0 + DFlash 2, NVFP4 KV · 131K context in 16 GB · greedy, output identical to plain decoding · KLD vs BF16 0.0032 (fp16 KV), 0.0103 (NVFP4 KV)</div>
+  </div>
+
+  <div class="band">
+    <div>
+      <h1 class="small">LFM3-VL-2B</h1>
+      <div class="sub">LiquidAI · on Basalt · same card</div>
+      <div class="hero"><b>331</b><span>tok/s</span></div>
+      <div class="cap">generation, one stream · up to 64 at once</div>
+    </div>
+    <div>
+      <table>
+        <tr><th></th><th>Basalt</th><th>llama.cpp</th></tr>
+        <tr><td class="lbl">prefill, 4K</td><td class="hi">30.0K<small>tok/s</small></td><td>29.7K<small>tok/s</small></td></tr>
+        <tr><td class="lbl">prefill, 16K</td><td>26.7K<small>tok/s</small></td><td>27.0K<small>tok/s</small></td></tr>
+        <tr><td class="lbl">generate</td><td>331<small>tok/s</small></td><td>337<small>tok/s</small></td></tr>
+      </table>
+    </div>
+    <div class="side">
+      <div class="k">The family</div>
+      <div class="t" style="margin-top:12px">LFM3-1.7B<br>Omni-2B (images)<br>Audio-2B (text)</div>
+      <div class="t m">same engine model</div>
+    </div>
+    <div class="foot">Q8_0, fp16 KV · KLD vs BF16 0.0024 · images and video · llama.cpp b12004 (llama-bench) on Liquid's Q8_0 GGUF</div>
+  </div>
+
+  <div class="photo">
+    <div class="head"><h2>Photo test</h2><span>76 pictures, one sentence each, same card · images per second, 16 requests at once</span></div>
+    <div class="bars">
+      <div class="name"><b>LFM3-VL-2B</b> · Basalt</div>
+      <div class="row"><div class="bar b" style="width: 330px"></div><span class="v">32.9<small>img/s</small></span><span class="o">10.5 one at a time</span></div>
+      <div class="name"><b>LFM3-VL-2B</b> · llama.cpp</div>
+      <div class="row"><div class="bar" style="width: 163px"></div><span class="v">16.3<small>img/s</small></span><span class="o">8.2 one at a time</span></div>
+      <div class="name"><b>SenseNova-Loop-9B</b> · Basalt</div>
+      <div class="row"><div class="bar b" style="width: 42px"></div><span class="v">4.2<small>img/s</small></span><span class="o">1.3 one at a time</span></div>
+      <div class="axis"><span>0</span><span>32.9</span></div>
+    </div>
+    <div class="foot" style="padding-top:11px">~208 prompt tokens a picture; answers ~23 tokens (LFM3), ~48 (SenseNova, MTP drafting) · a fun comparison, not a general benchmark</div>
+  </div>
+
+</div>
+</body>
+</html>
