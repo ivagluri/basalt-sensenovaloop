@@ -109,6 +109,9 @@ struct WindowScratch {
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
+constexpr int kMoePairs = 32768;   // the most (row, expert) pairs moe::group takes at once
+/// A prompt chunk's rows a routed-expert tile takes: kMoeTile, fewer when its pairs would pass kMoePairs (top-16).
+inline int moe_tile(const Geometry& g) { return std::min(kMoeTile, kMoePairs / std::max(1, g.moe_used)); }
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)

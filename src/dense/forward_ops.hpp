@@ -400,8 +400,9 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     ra.k = K;
     ra.weight_scale = g.moe_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    const int tile = chunk ? moe_tile(g) : kMoeTile;   // a prompt chunk within moe::group's pairs; a decode window as before
+    for (int t0 = 0; t0 < T; t0 += tile) {
+        const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
