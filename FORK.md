@@ -92,8 +92,11 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   a routed layer of the dense stack may take its experts from `core::ExpertTier` (Gemma 4's doorbell hand-off for decode
   windows, the CPU pool and a second card computing the rest; prompts stage them on the card), opted into by
   `qwen35::Variant::tier`; with the experts not all on the card the decode windows drop their Q8 planes of the dense
-  matrices for expert room (`Options::expert_planes`). Without a tier nothing changes: 13 packs' greedy ids are the
-  same as before it.
+  matrices for expert room (`Options::expert_planes`). Without a tier nothing changes: 14 packs' greedy ids are the
+  same as before it (Qwen3.8-27B, LFM3 x4, SenseNova x2, MiniCPM5 x2 on this stack; Qwen4-35B, Flash-Next, Hy4-Flash,
+  Inkling 2 Mini and Gemma 4 26B-A4B, whose engines do not link it). Not run: ERNIE 5.5 and DeepSeek 4.1 (packs past the
+  test machine's memory), GLM-5.3-Flash (no pack), and Qwen3.6-35B-A3B, which uses this stack's routed experts but
+  needs a card larger than 16 GB on either build.
 
 ## Licences and credits
 
