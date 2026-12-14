@@ -130,6 +130,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "lfm3":
         from serve.models.lfm3 import Lfm3
         return Lfm3()
+    if arch == "minicpm5_moe":
+        from serve.models.minicpm5 import MiniCPM5
+        return MiniCPM5()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template
