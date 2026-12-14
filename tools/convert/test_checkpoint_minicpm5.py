@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_minicpm5 as P  # noqa: E402
+import checkpoint_qwen35 as Q  # noqa: E402
 import checkpoint_qwen35moe as M  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelFile  # noqa: E402
@@ -210,6 +211,69 @@ class PackTest(unittest.TestCase):
         self.assertEqual((T["blk.0.ffn_down.weight"]["type"], T["blk.0.ffn_down.weight"]["shape"]), ("Q8_0", [FF, H]))
         self.assertEqual((T["output.weight"]["type"], T["output.weight"]["shape"]), ("Q8_0", [H, VOCAB]))
         self.assertNotIn("output.scale", T)
+
+
+RANK, DL = 32, 2   # the DSpark drafter's Markov rank and layers
+
+
+def dspark_fixture(d: Path, edit=None):
+    """openbmb's DSpark drafter for MiniCPM5 (Qwen3DSparkModel), narrowed: two full-attention layers, five target layers."""
+    cfg = {"architectures": ["Qwen3DSparkModel"], "projector_type": "dspark", "attention_mode": "gqa", "block_size": 7,
+           "mask_token_id": 5, "target_layer_ids": [0, 1, 2, 1, 2], "num_target_layers": LAYERS, "hidden_size": H,
+           "intermediate_size": FF, "num_attention_heads": NHEAD, "num_key_value_heads": NKV, "head_dim": HD,
+           "num_hidden_layers": DL, "layer_types": ["full_attention"] * DL, "use_sliding_window": False,
+           "sliding_window": None, "max_position_embeddings": 524288, "vocab_size": VOCAB, "draft_vocab_size": VOCAB,
+           "markov_rank": RANK, "markov_head_type": "vanilla", "enable_confidence_head": True, "rms_norm_eps": 1e-6,
+           "rope_parameters": {"rope_theta": 5000000, "rope_type": "default"}}
+    if edit:
+        edit(cfg)
+    t = {"fc.weight": bf(H, 5 * H), "hidden_norm.weight": bf(H), "norm.weight": bf(H),
+         "markov_head.markov_w1.weight": bf(VOCAB, RANK), "markov_head.markov_w2.weight": bf(VOCAB, RANK),
+         "confidence_head.proj.weight": bf(1, H + RANK), "confidence_head.proj.bias": bf(1)}
+    for l in range(DL):
+        p = f"layers.{l}."
+        t.update({p + "input_layernorm.weight": bf(H), p + "post_attention_layernorm.weight": bf(H),
+                  p + "self_attn.q_proj.weight": bf(NHEAD * HD, H), p + "self_attn.k_proj.weight": bf(NKV * HD, H),
+                  p + "self_attn.v_proj.weight": bf(NKV * HD, H), p + "self_attn.o_proj.weight": bf(H, NHEAD * HD),
+                  p + "self_attn.q_norm.weight": bf(HD), p + "self_attn.k_norm.weight": bf(HD),
+                  p + "mlp.gate_proj.weight": bf(FF, H), p + "mlp.up_proj.weight": bf(FF, H), p + "mlp.down_proj.weight": bf(H, FF)})
+    write_safetensors(d / "model.safetensors", t)
+    (d / "config.json").write_text(json.dumps(cfg))
+
+
+class DSparkTest(unittest.TestCase):
+    def drafter(self, edit=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ck").mkdir()
+            (t / "ds").mkdir()
+            fixture(t / "ck")
+            dspark_fixture(t / "ds", edit)
+            ck = C.Checkpoint(t / "ck")
+            P.adopt(ck)
+            return Q.Drafter(t / "ds", ck, LAYERS)
+
+    def test_tensors_and_keys(self):
+        d = self.drafter()
+        T = d.tensors
+        self.assertEqual([f"dflash.fc.{j}.weight" for j in range(5)], [n for n in T if n.startswith("dflash.fc.")])
+        self.assertEqual((T["dflash.selector.pred"].type_name, T["dflash.selector.pred"].ne), ("BF16", [RANK, VOCAB]))
+        self.assertEqual(T["dflash.selector.succ"].src, "markov_head.markov_w2.weight")
+        self.assertNotIn("dflash.selector.hidden.weight", T)              # DSpark's bias needs no hidden projection
+        self.assertFalse(any("conf" in n for n in T))                     # the confidence head is left out
+        self.assertFalse(any("conv" in n for n in T))
+        kv = d.kv("minicpm5_moe")
+        A = "minicpm5_moe.dflash."
+        self.assertEqual((kv[A + "block_size"], kv[A + "mask_token_id"], kv[A + "target_layers"]), (7, 5, [0, 1, 2, 1, 2]))
+        self.assertEqual((kv[A + "conv_kernel"], kv[A + "selector_rank"], kv[A + "selector_top_k"]), (0, RANK, 64))
+        self.assertEqual((kv[A + "sliding_window"], kv[A + "sample_from_anchor"]), (524288, True))   # the whole context
+        self.assertNotIn(A + "full_attention_layers", kv)
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(S.ConvertError, "vanilla-Markov"):
+            self.drafter(lambda c: c.update(markov_head_type="rnn"))
+        with self.assertRaisesRegex(S.ConvertError, "reduced draft vocabulary"):
+            self.drafter(lambda c: c.update(draft_vocab_size=64))
 
 
 if __name__ == "__main__":
