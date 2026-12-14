@@ -8,10 +8,13 @@ its maintainers. The model's own project, with its code, architecture and evalua
 
 It also adds LiquidAI's LFM3 family: [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) with images and video, and
 LFM3-1.7B, Omni-2B and Audio-2B (the last two as language models; there is no audio input or output). See LFM3-VL-2B below.
+And openbmb's [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B), a mixture of experts, with its DSpark
+drafter. See MiniCPM5 below.
 
 The fork is a small set of commits on Basalt's `main`. SenseNova runs as a variant of Basalt's `qwen35` adapter, and LFM3
 has its own adapter on the same loader, with gated short convolutions, sliding-window attention and sandwich norms added to
-the dense stack; the other models in Basalt are unchanged.
+the dense stack; MiniCPM5 has its own adapter there too, with a sigmoid router, a dense first layer and DSpark added. The
+other models in Basalt are unchanged.
 
 **Status:** built and run on an RTX 5070 Ti (Linux, CUDA 13.4). Quality against BF16 matches the fork's earlier build
 (2-chunk KL divergence 0.0032, same top-1 98.24%), and so does speed (about 4,000 tokens/s reading a prompt, 46
@@ -26,6 +29,12 @@ vision encoder. Its greedy text and image descriptions match the checkpoint's re
 reads the 76-image photo test at 32.1 images/s on an RTX 5070 Ti (llama.cpp: 16.3 on the same card); one stream reads
 prompts and decodes at about llama.cpp's speed. Guide:
 [docs/models/lfm3-vl.md](docs/models/lfm3-vl.md).
+
+**MiniCPM5-15B-A2.5B** (branch `minicpm5`): openbmb's 15B mixture of experts (2.5B used a token), text, on one 16 GB card
+with NVFP4 experts (8.8 GiB pack). Its KL divergence against the BF16 checkpoint is 0.034, against llama.cpp's Q8_0 at
+0.031 and Q4_K_M at 0.063. On an RTX 5070 Ti it reads a 4K prompt at 14.9K tokens/s and decodes at 296 tokens/s
+(llama.cpp Q4_K_M: 9.5K and 263); with openbmb's DSpark drafter 384, 895 and 363 tokens/s on the conversation, JSON and
+essay fixtures (llama.cpp with the same drafter: 167, 530 and 146). Guide: [docs/models/minicpm5.md](docs/models/minicpm5.md).
 
 ## Quick start
 
@@ -72,8 +81,15 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
 - `src/dense/session.cpp`: with MTP drafting, a prompt of one token no longer writes the drafter's KV one cell before
   the cache (a Basalt bug; this model always drafts with MTP, so it meets it on any one-token completion).
 - The converter: `--head q8`, F32 tensors kept as F32, and shards found through `model.safetensors.index.json`.
+- For MiniCPM5 (`src/models/minicpm5_moe`, `serve/models/minicpm5.py`, `tools/convert/checkpoint_minicpm5.py`):
+  `attn_qk_prepare` without q/k norms; in `src/dense` a sigmoid router with a correction bias (the shared
+  `router_select`), a shared expert added ungated, dense layers before the first expert layer, a prompt chunk's expert
+  tile within `moe::group`'s 32,768 pairs (top-16), and a block drafter that drafts from its anchor row with a Markov
+  head as its selector (DSpark); the tokenizer's `glm4` split after digit runs (`pretok_glm4_digits`); a tool grammar for
+  calls with nothing around them. Each is off for the models above.
 
 ## Licences and credits
 
 Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova). The implementation follows the checkpoint's
-own remote code.
+own remote code. MiniCPM5-15B-A2.5B and its DSpark drafter are Apache-2.0 (openbmb); the port follows transformers'
+`minicpm5_moe` and llama.cpp's DSpark (MIT).
