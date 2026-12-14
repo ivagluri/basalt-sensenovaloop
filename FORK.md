@@ -6,8 +6,12 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) that adds
 its maintainers. The model's own project, with its code, architecture and evaluations:
 [OpenSenseNova/SenseNova-Loop](https://github.com/OpenSenseNova/SenseNova-Loop).
 
-The fork is a small set of commits on Basalt's `main`. The model runs as a variant of Basalt's `qwen35` adapter, so
-everything else in Basalt is unchanged.
+It also adds LiquidAI's LFM3 family: [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) with images and video, and
+LFM3-1.7B, Omni-2B and Audio-2B (the last two as language models; there is no audio input or output). See LFM3-VL-2B below.
+
+The fork is a small set of commits on Basalt's `main`. SenseNova runs as a variant of Basalt's `qwen35` adapter, and LFM3
+has its own adapter on the same loader, with gated short convolutions, sliding-window attention and sandwich norms added to
+the dense stack; the other models in Basalt are unchanged.
 
 **Status:** built and run on an RTX 5070 Ti (Linux, CUDA 13.4). Quality against BF16 matches the fork's earlier build
 (2-chunk KL divergence 0.0032, same top-1 98.24%), and so does speed (about 4,000 tokens/s reading a prompt, 46
