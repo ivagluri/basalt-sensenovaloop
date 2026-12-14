@@ -34,6 +34,7 @@ constexpr PreTok kJoyai = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
 constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
+constexpr PreTok kGlm4Digits = basalt::program::tokenizer::pretok_glm4_digits;
 constexpr PreTok kQwen2 = basalt::program::tokenizer::pretok_qwen2;
 }  // namespace
 
@@ -566,6 +567,47 @@ void glm4_pieces() {
     }
 }
 
+// glm4's split after digit runs are isolated three at a time; the pieces are Python's `regex` on the two Split patterns of
+// MiniCPM5's tokenizer.json, run in turn. The cases marked differ are where glm4's one expression splits otherwise.
+void glm4_digits_pieces() {
+    struct Case {
+        const char* text;
+        std::vector<std::string> pieces;
+    };
+    const Case cases[] = {
+        {"  123", {"  ", "123"}},  // differs
+        {"x  1234567 y", {"x", "  ", "123", "456", "7", " y"}},  // differs
+        {"\x0A  42\x0A", {"\x0A", "  ", "42", "\x0A"}},  // differs
+        {"a1b22c333d4444", {"a", "1", "b", "22", "c", "333", "d", "444", "4"}},
+        {"1's 2'Re", {"1", "'s", " ", "2", "'Re"}},
+        {"price:  $1,000.50!", {"price", ":", " ", " $", "1", ",", "000", ".", "50", "!"}},
+        {"\x09\x09" "7", {"\x09\x09", "7"}},  // differs
+        {"  \xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4", {"  ", "\xD9\xA1\xD9\xA2\xD9\xA3", "\xD9\xA4"}},  // differs
+        {"\xE4\xB8\x80\xE4\xBA\x8C 12 \xE4\xB8\x89", {"\xE4\xB8\x80\xE4\xBA\x8C", " ", "12", " \xE4\xB8\x89"}},
+        {"e\xCC\x81 99", {"e", "\xCC\x81", " ", "99"}},
+        {"  x  ", {" ", " x", "  "}},
+        {"", {}},
+        {"12  ", {"12", "  "}},
+        {"x\x0D\x0A   3", {"x", "\x0D\x0A", "   ", "3"}},  // differs
+        {"\xC2\xB2\xC2\xB3 x", {"\xC2\xB2\xC2\xB3", " x"}},
+    };
+    for (const Case& c : cases) {
+        std::vector<size_t> ends;
+        kGlm4Digits(c.text, std::string(c.text).size(), ends);
+        std::vector<std::string> got;
+        size_t from = 0;
+        for (size_t e : ends) { got.push_back(std::string(c.text).substr(from, e - from)); from = e; }
+        if (got != c.pieces) {
+            std::fprintf(stderr, "FAIL glm4_digits '%s':", c.text);
+            for (const std::string& p : got) std::fprintf(stderr, " [%s]", p.c_str());
+            std::fprintf(stderr, " want");
+            for (const std::string& p : c.pieces) std::fprintf(stderr, " [%s]", p.c_str());
+            std::fprintf(stderr, "\n");
+            ++failures;
+        }
+    }
+}
+
 int parity(const std::string& dir, const std::string& golden) {
     Tokenizer t;
     std::string err;
@@ -576,6 +618,7 @@ int parity(const std::string& dir, const std::string& golden) {
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"minicpm5\"") != std::string::npos   ? kGlm4Digits
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
@@ -665,6 +708,7 @@ int main(int argc, char** argv) {
     sentencepiece();
     glm4_pieces();
     pretok_marks();
+    glm4_digits_pieces();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");
