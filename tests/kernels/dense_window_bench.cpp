@@ -1,6 +1,6 @@
 // tests/kernels/dense_window_bench.cpp - a decode window's products at a dense model's widths: MMVQ (iq_mmvq; for the
-// K-quants native_mmvq, which the dense decode windows run) at 1 and 8 columns against MMQ with an 8-row tile, for Q8_0,
-// NVFP4 and Nanbeige's Q4_K / Q6_K.  Prints us per call and GB/s of weights, and whether
+// K-quants native_mmvq) at 1 and 8 columns against MMQ with an 8-row tile, for Q8_0, NVFP4 and Nanbeige's Q4_K / Q6_K.
+// The dense windows run K-quants on MMQ: MMVQ is faster only up to 2 columns, and drafted windows are wider.  Prints us per call and GB/s of weights, and whether
 // MMQ's rows are bitwise the same whatever the rows given (1..8).  Exit 77 without a GPU.
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
