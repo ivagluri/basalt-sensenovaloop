@@ -1,11 +1,18 @@
 """Nanbeige checkpoint mapping at the released shapes, without allocating the weights."""
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checkpoint_nanbeige as N  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 
 
 class NanbeigeTest(unittest.TestCase):
@@ -62,6 +69,102 @@ class NanbeigeTest(unittest.TestCase):
         del self.ck.t["model.layers.21.self_attn.q_proj.weight"]
         with self.assertRaises(N.S.ConvertError):
             N.NanbeigePlan(self.ck)
+
+
+def llama_permute(w, n_head):
+    """convert_hf_to_gguf's LlamaModel.permute: each head's two rotary halves interleaved."""
+    return w.reshape(n_head, 2, w.shape[0] // n_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+
+
+def die(msg):
+    raise SystemExit(msg)
+
+
+class GraftTest(unittest.TestCase):
+    """--graft-gguf: Nanbeige's GGUF blocks as stored, q and k rows back in checkpoint order, the BF16 embedding kept."""
+    COLS, VOCAB = 256, 10
+    # pack name -> (GGUF type, rows, bytes per row); the base pack holds Q8_0 / F32 / BF16 at the same shapes
+    GGUF = {"token_embd.weight": ("Q6_K", VOCAB, 210), "blk.0.attn_q.weight": ("Q4_K", 6144, 144),
+            "blk.0.attn_k.weight": ("Q6_K", 1024, 210), "blk.0.post_attention_norm.weight": ("F32", 1, 4 * COLS),
+            "output.weight": ("Q5_K", VOCAB, 176)}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Path(self.tmp.name)
+        self.rng = np.random.default_rng(3)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def base(self):
+        parts, tens = [], {}
+        for n, (gt, rows, _) in self.GGUF.items():
+            kind = "BF16" if n == "token_embd.weight" else "F32" if gt == "F32" else "Q8_0"
+            nb = {"BF16": 2 * self.COLS, "F32": 4 * self.COLS, "Q8_0": self.COLS // 32 * 34}[kind] * rows
+            parts.append(self.rng.integers(0, 256, nb, dtype=np.uint8).tobytes())
+            shape = [self.COLS] if gt == "F32" else [self.COLS, rows]
+            tens[n] = {"type": kind, "type_id": {"BF16": 30, "F32": 0, "Q8_0": 8}[kind], "shape": shape, "bytes": nb}
+        w = ModelWriter(str(self.t / "base.basalt"))
+        w.add_bytes("tokenizer/vocab.json", b"{}")
+        for n, o in zip(tens, w.add_parts("gguf", parts, 32)):
+            tens[n]["offset"] = o
+        w.add_bytes("meta", json.dumps({"arch": "nanbeige", "name": "base", "gguf_kv": {"general.name": "base"},
+                                        "tensors": tens}).encode())
+        w.close()
+        return dict(zip(tens, parts))
+
+    def gguf(self, drop=(), extra=False, arch="nanbeige"):
+        g = GGUFWriter()
+        g.add("general.architecture", arch)
+        g.add("nanbeige.num_loops", 2, "u32")
+        blobs = {}
+        for n, (gt, rows, rb) in self.GGUF.items():
+            name = N.gguf_name(n)
+            if name in drop:
+                continue
+            raw = self.rng.integers(0, 256, (rows, rb), dtype=np.uint8)
+            blobs[n] = raw
+            g.add_raw(name, [self.COLS] if gt == "F32" else [self.COLS, rows], gt, raw.tobytes())
+        if extra:
+            g.add_raw("blk.0.ffn_up.weight", [self.COLS, 4], "Q4_K", bytes(4 * 144))
+        g.write(self.t / "official.gguf")
+        return blobs
+
+    def graft(self, out="out.basalt"):
+        a = type("A", (), {"base": str(self.t / "base.basalt"), "graft_gguf": str(self.t / "official.gguf"),
+                           "out": str(self.t / out), "force": False, "name": None})
+        N.graft_gguf(a, die)
+        m = ModelFile(str(self.t / out))
+        return m, json.loads(m.read("meta"))
+
+    def test_unpermute_inverts_llama_permute(self):
+        for heads in (48, 8):
+            w = np.arange(heads * 128 * 3).reshape(heads * 128, 3)
+            np.testing.assert_array_equal(llama_permute(w, heads)[N.unpermute_rows(heads * 128)], w)
+
+    def test_graft(self):
+        base, blobs = self.base(), self.gguf()
+        m, meta = self.graft()
+        t, g = meta["tensors"], m.read("gguf")
+        part = lambda n: g[t[n]["offset"]:t[n]["offset"] + t[n]["bytes"]]
+        self.assertEqual(m.read("tokenizer/vocab.json"), b"{}")
+        self.assertEqual((t["token_embd.weight"]["type"], part("token_embd.weight")), ("BF16", base["token_embd.weight"]))
+        self.assertEqual(part("blk.0.post_attention_norm.weight"), blobs["blk.0.post_attention_norm.weight"].tobytes())
+        self.assertEqual((t["output.weight"]["type"], t["output.weight"]["type_id"]), ("Q5_K", 13))
+        self.assertEqual(part("output.weight"), blobs["output.weight"].tobytes())
+        for n, heads in (("blk.0.attn_q.weight", 48), ("blk.0.attn_k.weight", 8)):
+            rows = np.frombuffer(part(n), np.uint8).reshape(blobs[n].shape)
+            np.testing.assert_array_equal(llama_permute(rows, heads), blobs[n])
+        self.assertEqual(t["blk.0.attn_q.weight"]["type"], "Q4_K")
+        self.assertEqual(meta["gguf_graft"]["types"], {"BF16": 1, "Q4_K": 1, "Q6_K": 1, "F32": 1, "Q5_K": 1})
+
+    def test_rejects(self):
+        self.base()
+        for kw in ({"drop": ("blk.0.attn_k.weight",)}, {"extra": True}, {"arch": "llama"}):
+            self.gguf(**kw)
+            with self.subTest(**{k: str(v) for k, v in kw.items()}), self.assertRaises(SystemExit):
+                self.graft("bad.basalt")
+            self.assertFalse((self.t / "bad.basalt").exists())
 
 
 if __name__ == "__main__":

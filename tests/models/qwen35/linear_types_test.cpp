@@ -20,13 +20,16 @@ int main() {
     check(linear_type_error(w, kTypeQ8_0, 17408, 5120).empty(), "Q8_0 runs");
     check(linear_type_error(w, kTypeNvfp4Planes, 17408, 5120).empty(), "NVFP4_PLANES of 128-row blocks runs");
     check(linear_type_error(w, kTypeF8, 6144, 5120).empty(), "F8_E4M3 with 256-value rows runs");
+    for (int t : {kTypeQ4_K, kTypeQ5_K, kTypeQ6_K})
+        check(linear_type_error(w, t, 10752, 3072).empty(), "K-quants of whole 256-value blocks run (Nanbeige's GGUF tiers)");
+    check(has(linear_type_error(w, kTypeQ4_K, 4, 160), "whole 256-value blocks"), "K-quant rows of 160 values are refused");
 
     const std::string old = linear_type_error(w, kTypeNvfp4, 17408, 5120);
     check(has(old, "blk.0.ffn_gate.weight") && has(old, "older than NVFP4_PLANES") && has(old, "re-convert"),
           "an old pack's ggml-block NVFP4 matrix is told to re-convert, by name");
 
     const std::string f32 = linear_type_error(w, kTypeF32, 17408, 5120);
-    check(has(f32, "blk.0.ffn_gate.weight is F32") && has(f32, "Q8_0, NVFP4_PLANES and F8_E4M3"),
+    check(has(f32, "blk.0.ffn_gate.weight is F32") && has(f32, "Q8_0, Q4_K, Q5_K, Q6_K, NVFP4_PLANES and F8_E4M3"),
           "another type is named, with the types the kernels read");
     check(has(linear_type_error(w, kTypeNvfp4Planes, 100, 5120), "rows in 128s"), "planes of 100 rows are refused");
     check(has(linear_type_error(w, kTypeNvfp4Planes, 128, 96), "64-value groups"), "planes of 96 values are refused");
