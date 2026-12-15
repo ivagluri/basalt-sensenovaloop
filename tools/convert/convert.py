@@ -147,6 +147,12 @@ The 8-bit Qwen4 pack (MXFP8 experts, Q8_0 projections), straight from the BF16 c
   DFlash 2 block drafter) becomes the dflash2 section. The hc8 section is written as for every pack. --head-i8,
   --drafter, --dense-q8-0 and --ple-q also work without --experts-mxfp8 (NVFP4 experts).
 
+Nanbeige's own GGUF weights
+    python3 tools/convert/convert.py --graft-gguf Nanbeige4.3-3B-Q6_K.gguf --base Q8.basalt --out MODEL.basalt [--name N] [--force]
+  Q8.basalt is the pack converted from the BF16 checkpoint. Every layer tensor, the output norm and the head are
+  replaced by the GGUF's blocks as stored (F32, Q8_0, Q4_K, Q5_K, Q6_K; q and k rows put back in checkpoint order);
+  the token embedding and every other section are copied byte for byte.
+
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
@@ -661,6 +667,10 @@ def main():
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
                          "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")
+    ap.add_argument("--graft-gguf", metavar="FILE.gguf",
+                    help="with --base PACK and --out: a Nanbeige pack with its layer tensors, output norm and head as "
+                         "stored in Nanbeige's official GGUF (Q8_0, Q6_K or Q4_K_M), the token embedding kept from PACK")
+    ap.add_argument("--base", metavar="PACK.basalt", help="with --graft-gguf: the Nanbeige pack converted from the BF16 checkpoint")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",
@@ -807,6 +817,12 @@ def main():
         ap.error("--out is required")
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
+    if a.graft_gguf or a.base:
+        if not (a.graft_gguf and a.base) or a.checkpoint or a.gguf or a.sections_from or a.requant_dense_q6k or a.dry_run:
+            ap.error("--graft-gguf takes --base, --out, --name and --force")
+        import checkpoint_nanbeige as N
+        N.graft_gguf(a, die)
+        return
     if a.requant_dense_q6k:
         if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")

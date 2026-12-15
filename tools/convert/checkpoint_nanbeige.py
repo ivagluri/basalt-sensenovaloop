@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import pathlib
 
+import numpy as np
+
 import checkpoint as C
 import checkpoint_qwen35 as Q
 import model_sections as S
@@ -100,3 +102,125 @@ def build(a, Job, fingerprint, die):
     if not a.name:
         a.name = pathlib.Path(a.checkpoint).name + (" NVFP4" if a.nvfp4 else " MLP-NVFP4" if a.mlp_nvfp4 else " Q8_0")
     Q.build(a, Job, fingerprint, die, lambda ck, head: NanbeigePlan(ck, head, a.nvfp4, a.mlp_nvfp4))
+
+
+# ------------------------------------------------------------------ Nanbeige's own GGUF weights in a pack
+# The official Q6_K and Q4_K_M GGUFs hold quantization-aware-trained weights (QAD + RL-QAT) that round-to-nearest from
+# BF16 does not reach (docs/precision/nanbeige.md). Their k-quant blocks go into the pack as stored; the engine reads
+# them through MMQ. Their norms differ from the BF16 checkpoint's (scales folded into them), so every layer tensor comes
+# from the GGUF. The token embedding was not retrained, so the base pack's BF16 rows stay.
+GRAFT_TYPES = {"F32", "Q8_0", "Q4_K", "Q5_K", "Q6_K"}
+GRAFT_NAMES = {"post_attention_norm": "ffn_norm"}     # pack name -> llama.cpp's
+HEAD_DIM = 128
+ROPE_HEADS = {"attn_q": 48, "attn_k": 8}
+
+
+def gguf_name(pack_name: str) -> str:
+    parts = pack_name.split(".")
+    if len(parts) == 4 and parts[0] == "blk":
+        parts[2] = GRAFT_NAMES.get(parts[2], parts[2])
+    return ".".join(parts)
+
+
+def unpermute_rows(rows: int) -> np.ndarray:
+    """The GGUF row each checkpoint row of q or k is: llama.cpp's converter interleaves each head's two rotary halves
+    (row h*128 + 2i + j of the GGUF is row h*128 + 64j + i of the checkpoint)."""
+    r = np.arange(rows)
+    h, rem = r // HEAD_DIM, r % HEAD_DIM
+    j, i = rem // (HEAD_DIM // 2), rem % (HEAD_DIM // 2)
+    return h * HEAD_DIM + 2 * i + j
+
+
+def graft_gguf(a, die) -> None:
+    """BASE (a Nanbeige pack from the BF16 checkpoint) with its layer tensors, output norm and head taken from Nanbeige's
+    GGUF as stored (q and k rows put back in checkpoint order); the token embedding and every other section kept."""
+    import time
+
+    from convert_job import fingerprint
+    from gguf_reader import GGUFFile
+    from model_file import TENSOR_ALIGN, ModelFile, Stream
+
+    src, gpath, out = pathlib.Path(a.base), pathlib.Path(a.graft_gguf), pathlib.Path(a.out)
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    for p in (src, gpath):
+        if not p.is_file():
+            die(f"missing input: {p}")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if meta.get("arch") != "nanbeige":
+        die(f"{src} is not a nanbeige pack")
+    g = GGUFFile(gpath)
+    if g.metadata.get("general.architecture") != "nanbeige" or g.metadata.get("nanbeige.num_loops") != 2:
+        die(f"{gpath} is not a two-loop nanbeige GGUF")
+    gt = {t.name: t for t in g.tensors}
+    gguf_off, _ = base.section("gguf")
+    tensors = meta["tensors"]
+    order = sorted(tensors, key=lambda n: tensors[n]["offset"])
+    used, parts, new = set(), [], {}
+    for n in order:
+        info = dict(tensors[n])
+        if n == "token_embd.weight":
+            parts.append((str(src), gguf_off + info["offset"], info["bytes"]))
+            new[n] = info
+            continue
+        t = gt.get(gguf_name(n))
+        if t is None:
+            die(f"{gpath.name} has no {gguf_name(n)}")
+        used.add(t.name)
+        if t.shape != info["shape"] or t.type_name not in GRAFT_TYPES:
+            die(f"{t.name}: {t.type_name} {t.shape}, expected one of {sorted(GRAFT_TYPES)} of {info['shape']}")
+        size = t.expected_bytes()
+        if len(t.shape) == 2 and t.type_name != "F32" and t.shape[0] % 256:
+            die(f"{t.name}: rows of {t.shape[0]} values (MMQ reads whole 256-value blocks)")
+        at = g.data_start + t.offset
+        kind = n.split(".")[2] if n.startswith("blk.") else ""
+        if kind in ROPE_HEADS:
+            rows = t.shape[1]
+            if rows != ROPE_HEADS[kind] * HEAD_DIM:
+                die(f"{t.name}: {rows} rows, expected {ROPE_HEADS[kind]} heads of {HEAD_DIM}")
+            rb = size // rows
+
+            def permuted(at=at, rows=rows, rb=rb):
+                m = np.fromfile(gpath, dtype=np.uint8, count=rows * rb, offset=at).reshape(rows, rb)
+                yield np.ascontiguousarray(m[unpermute_rows(rows)]).tobytes()
+            parts.append(Stream(size, permuted()))
+        else:
+            parts.append((str(gpath), at, size))
+        info.update({"type": t.type_name, "type_id": t.type_id, "bytes": size})
+        new[n] = info
+    extra = sorted(set(gt) - used - {"token_embd.weight"})
+    if extra:
+        die(f"{gpath.name} has tensors the pack does not: {', '.join(extra[:8])}")
+    partial, w = S.stage_pack(out)
+    ok = False
+    try:
+        t0 = time.time()
+        for name in base.names():
+            if name == "meta":
+                continue
+            if name != "gguf":
+                off, size = base.section(name)
+                w.add_file(name, str(src), off, size)
+                continue
+            for n, o in zip(order, w.add_parts("gguf", parts, TENSOR_ALIGN)):
+                new[n]["offset"] = o
+        meta["tensors"] = new
+        meta["name"] = meta["gguf_kv"]["general.name"] = a.name or f"{gpath.stem} (official GGUF weights)"
+        counts = {}
+        for i in new.values():
+            counts[i["type"]] = counts.get(i["type"], 0) + 1
+        meta["gguf_graft"] = {"base": src.name, "gguf": gpath.name, "size": gpath.stat().st_size,
+                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(gpath),
+                              "types": counts,
+                              "method": "layer tensors, output norm and head as stored in the GGUF (q and k rows back in "
+                                        "checkpoint order); token embedding from the base pack (BF16)"}
+        w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    finally:
+        if not ok:
+            w.f.close()
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {out.stat().st_size / (1 << 30):.3f} GiB, {counts}, {time.time() - t0:.1f} s -> {out}")
