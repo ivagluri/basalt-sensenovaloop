@@ -15,3 +15,19 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+
+## Fork docs (basalt-small)
+
+Upstream's docs stay as they are. The fork's own [FORK.md](FORK.md) is written for a person, not an agent. When the
+fork adds a model or changes how one is built, give it a `FORK.md` section in this order:
+
+1. **Commands first:** download, convert and `basalt serve`, copy-pasteable, with one line per variant (no drafter, a
+   smaller tier).
+2. **A small results table:** size, KLD against BF16, decode and prompt speed, with the GPU and power limit, linking to
+   the full numbers in `docs/models/` and `docs/precision/`.
+3. **Then the reasoning** (`### Notes` or `### Why it's done this way`): why this pack, what was tried and lost, limits
+   and open issues, in plain sentences.
+
+Also add the model's row to the table at the top of `FORK.md`, and a bullet for any shared-code change under "What the
+fork changes in Basalt". Keep the detail in the model's guide; `FORK.md` keeps the steps short and drops no fact the
+guide doesn't carry.
