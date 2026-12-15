@@ -39,8 +39,9 @@ essay fixtures (llama.cpp with the same drafter: 167, 530 and 146). Guide: [docs
 
 **[Nanbeige 4.3 and 4.2 3B](docs/models/nanbeige.md)** are experimental text targets on one card. The dense stack
 runs all 22 layers twice with a shared RMSNorm between passes and separate KV cells per visit. The converter offers
-a Q8_0 default and two opt-in NVFP4 variants. Use Q8_0 for 4.3 experiments based on the
-[initial BF16 comparison](docs/precision/nanbeige.md). GPU validation of 4.2 is pending.
+a Q8_0 default, two opt-in NVFP4 variants and `--graft-gguf`, which reads Nanbeige's own quantization-trained Q6_K or
+Q4_K_M GGUF blocks into a pack; their decode windows run on MMVQ. Use Q6_K for 4.3 based on the
+[BF16 comparison](docs/precision/nanbeige.md). GPU validation of 4.2 is pending.
 
 ## Quick start
 
