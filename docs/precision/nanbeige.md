@@ -1,8 +1,8 @@
 # Nanbeige 4.3 3B precision
 
 Use Nanbeige's own [Q6_K GGUF weights](../models/nanbeige.md#build-and-convert) for 4.3. In the 20-chunk BOS
-screen below they stay within the error bars of our Q8_0 (KLD 0.0146 against 0.0110) at 3.9 GiB instead of 4.6.
-Their Q4_K_M is the small tier (KLD 0.083 at 3.2 GiB). Rounding BF16 straight to NVFP4 loses far more (0.226), and
+screen below they stay within the error bars of our Q8_0 (KLD 0.0141 against 0.0110) at 3.9 GiB instead of 4.6.
+Their Q4_K_M is the small tier (KLD 0.080 at 3.2 GiB). Rounding BF16 straight to NVFP4 loses far more (0.226), and
 calibration cannot close that gap: Nanbeige trained its 4- and 6-bit tiers for their grids, and round-to-nearest from
 BF16 is not what they ship. The 100-chunk check and the full [chat quality suite](quality-suite.md) are pending.
 These measurements cover 4.3 only.
@@ -28,13 +28,13 @@ Basalt reads the GGUF blocks as stored (`convert.py --graft-gguf`). Same rows, r
 | Pack | Mean KLD | Top-1 agreement (%) | PPL / stored BF16 | Decode conv tok/s |
 | --- | ---: | ---: | ---: | ---: |
 | Q8_0 (BF16 rounded) | 0.0110 ± 0.0029 | 95.55 ± 0.27 | 1.028 ± 0.005 | 85 |
-| Q6_K (Nanbeige) | 0.0146 ± 0.0022 | 95.37 ± 0.31 | 1.035 ± 0.005 | 115 |
-| Q4_K_M (Nanbeige) | 0.0832 ± 0.0087 | 88.53 ± 0.37 | 1.023 ± 0.012 | 149 |
+| Q6_K (Nanbeige) | 0.0141 ± 0.0020 | 95.24 ± 0.38 | 1.037 ± 0.004 | 87 |
+| Q4_K_M (Nanbeige) | 0.0797 ± 0.0083 | 88.24 ± 0.36 | 1.024 ± 0.012 | 115 |
 | Full NVFP4 (BF16 rounded) | 0.2256 ± 0.0160 | 80.12 ± 0.74 | 1.023 ± 0.016 | 164 |
 
-Decode is the `basalt-bench` conv fixture with one session, at 300 W ([execution](../models/nanbeige.md#execution)).
-The K-quant decode windows run on MMVQ. On MMQ, which prompt chunks still use, the gate gave 0.0141 ± 0.0020 (Q6_K) and
-0.0797 ± 0.0083 (Q4_K_M); the paired change from MMQ to MMVQ is +0.0005 ± 0.0009 and +0.0035 ± 0.0016.
+Decode is the `basalt-bench` conv fixture with one session and no drafter, at 300 W; the drafter's speed is in
+[execution](../models/nanbeige.md#execution). Run on MMVQ instead of MMQ, the gate moved by +0.0005 ± 0.0009 (Q6_K)
+and +0.0035 ± 0.0016 (Q4_K_M), paired.
 
 ### Why rounding BF16 to 4 bits loses more
 
