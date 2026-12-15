@@ -162,6 +162,20 @@ Sizes include the 0.94 GiB drafter. RTX 5070 Ti at 300 W; KLD is the 20-chunk Wi
   tokens a block. It needed only converter changes: all its layers attend the whole context and its config leaves
   `is_causal` out. Greedy output with it matches decoding without it, and batched sessions match a session alone.
 
+## Adding a model
+
+Upstream's docs stay as they are; this file is written for a person. A new model's section here follows the others:
+
+1. **Commands first:** download, convert and `basalt serve`, copy-pasteable, with one line per variant (no drafter, a
+   smaller tier).
+2. **A small results table:** size, KLD against BF16, decode and prompt speed, with the GPU and power limit, linking to
+   the full numbers in `docs/models/` and `docs/precision/`.
+3. **Then the reasoning** (`### Notes` or `### Why it's done this way`): why this pack, what was tried and lost, limits
+   and open issues, in plain sentences.
+
+Add its row to the table at the top too, and a bullet for any shared-code change under "What the fork changes in
+Basalt". The detail lives in the model's guide; this file keeps the steps short.
+
 ## What the fork changes in Basalt
 
 Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
