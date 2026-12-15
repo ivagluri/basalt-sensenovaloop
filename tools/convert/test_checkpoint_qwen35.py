@@ -875,6 +875,43 @@ class LoopDrafterTest(unittest.TestCase):
             self.drafter(visits=None)
 
 
+class FullAttentionDrafterTest(unittest.TestCase):
+    """Nanbeige4.3-3B-Dflash2's config: every layer full attention, no sliding window, is_causal left out and block_size
+    beside dflash_config; its targets are layer visits of the two-pass model."""
+
+    CK = type("Ck", (), {"text": {"hidden_size": H, "vocab_size": VOCAB, "num_hidden_layers": 22}})()
+
+    def drafter(self, edit=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_drafter(d, targets=(1, 10, 22, 32, 40))
+            cfg = json.loads((d / "config.json").read_text())
+            del cfg["is_causal"]
+            cfg["block_size"] = cfg["dflash_config"].pop("block_size")
+            cfg.update(num_target_layers=44, num_hidden_layers=2, layer_types=["full_attention"] * 2,
+                       sliding_window=None, max_position_embeddings=524288)
+            if edit:
+                edit(cfg)
+            (d / "config.json").write_text(json.dumps(cfg))
+            return Q.Drafter(d, self.CK, 44)
+
+    def test_metadata(self):
+        kv = self.drafter().kv("nanbeige")
+        self.assertEqual(kv["nanbeige.dflash.target_layers"], [1, 10, 22, 32, 40])
+        self.assertEqual(kv["nanbeige.dflash.full_attention_layers"], [0, 1])
+        self.assertEqual(kv["nanbeige.dflash.sliding_window"], 524288)
+        self.assertEqual(kv["nanbeige.dflash.block_size"], 8)
+
+    def test_refusals(self):
+        def causal(c):
+            c["is_causal"] = True
+        def mixed_without_window(c):
+            c["layer_types"] = ["full_attention", "chunked_attention"]
+        for edit in (causal, mixed_without_window):
+            with self.assertRaises(S.ConvertError, msg=edit.__name__):
+                self.drafter(edit)
+
+
 class UBTreeDrafterTest(unittest.TestCase):
     def test_factor_tables_and_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

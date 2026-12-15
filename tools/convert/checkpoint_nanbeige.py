@@ -97,8 +97,8 @@ class NanbeigePlan(Q.Plan):
 
 
 def build(a, Job, fingerprint, die):
-    if a.drafter or a.dflash2 or a.dfly or a.dense_q6k:
-        die("Nanbeige takes a BF16 checkpoint without a drafter or Q6_K projections")
+    if a.dflash2 or a.dfly or a.dense_q6k:
+        die("Nanbeige takes a BF16 checkpoint, optionally with --drafter (its DFlash 2 block drafter), and no Q6_K projections")
     if not a.name:
         a.name = pathlib.Path(a.checkpoint).name + (" NVFP4" if a.nvfp4 else " MLP-NVFP4" if a.mlp_nvfp4 else " Q8_0")
     Q.build(a, Job, fingerprint, die, lambda ck, head: NanbeigePlan(ck, head, a.nvfp4, a.mlp_nvfp4))
@@ -133,7 +133,8 @@ def unpermute_rows(rows: int) -> np.ndarray:
 
 def graft_gguf(a, die) -> None:
     """BASE (a Nanbeige pack from the BF16 checkpoint) with its layer tensors, output norm and head taken from Nanbeige's
-    GGUF as stored (q and k rows put back in checkpoint order); the token embedding and every other section kept."""
+    GGUF as stored (q and k rows put back in checkpoint order); the token embedding, the block drafter's dflash.* tensors
+    and every other section kept."""
     import time
 
     from convert_job import fingerprint
@@ -160,7 +161,7 @@ def graft_gguf(a, die) -> None:
     used, parts, new = set(), [], {}
     for n in order:
         info = dict(tensors[n])
-        if n == "token_embd.weight":
+        if n == "token_embd.weight" or n.startswith("dflash."):   # the embedding and the block drafter stay the base's
             parts.append((str(src), gguf_off + info["offset"], info["bytes"]))
             new[n] = info
             continue
@@ -214,7 +215,7 @@ def graft_gguf(a, die) -> None:
                               "fingerprint_sha256_first_last_64mib_and_size": fingerprint(gpath),
                               "types": counts,
                               "method": "layer tensors, output norm and head as stored in the GGUF (q and k rows back in "
-                                        "checkpoint order); token embedding from the base pack (BF16)"}
+                                        "checkpoint order); token embedding (BF16) and any dflash.* drafter from the base pack"}
         w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

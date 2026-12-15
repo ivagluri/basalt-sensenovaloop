@@ -81,7 +81,8 @@ def die(msg):
 
 
 class GraftTest(unittest.TestCase):
-    """--graft-gguf: Nanbeige's GGUF blocks as stored, q and k rows back in checkpoint order, the BF16 embedding kept."""
+    """--graft-gguf: Nanbeige's GGUF blocks as stored, q and k rows back in checkpoint order, the BF16 embedding and the
+    block drafter kept."""
     COLS, VOCAB = 256, 10
     # pack name -> (GGUF type, rows, bytes per row); the base pack holds Q8_0 / F32 / BF16 at the same shapes
     GGUF = {"token_embd.weight": ("Q6_K", VOCAB, 210), "blk.0.attn_q.weight": ("Q4_K", 6144, 144),
@@ -104,6 +105,9 @@ class GraftTest(unittest.TestCase):
             parts.append(self.rng.integers(0, 256, nb, dtype=np.uint8).tobytes())
             shape = [self.COLS] if gt == "F32" else [self.COLS, rows]
             tens[n] = {"type": kind, "type_id": {"BF16": 30, "F32": 0, "Q8_0": 8}[kind], "shape": shape, "bytes": nb}
+        drafter = self.rng.integers(0, 256, 4 * self.COLS // 32 * 34, dtype=np.uint8).tobytes()   # not in the GGUF
+        parts.append(drafter)
+        tens["dflash.fc.0.weight"] = {"type": "Q8_0", "type_id": 8, "shape": [self.COLS, 4], "bytes": len(drafter)}
         w = ModelWriter(str(self.t / "base.basalt"))
         w.add_bytes("tokenizer/vocab.json", b"{}")
         for n, o in zip(tens, w.add_parts("gguf", parts, 32)):
@@ -149,6 +153,7 @@ class GraftTest(unittest.TestCase):
         part = lambda n: g[t[n]["offset"]:t[n]["offset"] + t[n]["bytes"]]
         self.assertEqual(m.read("tokenizer/vocab.json"), b"{}")
         self.assertEqual((t["token_embd.weight"]["type"], part("token_embd.weight")), ("BF16", base["token_embd.weight"]))
+        self.assertEqual((t["dflash.fc.0.weight"]["type"], part("dflash.fc.0.weight")), ("Q8_0", base["dflash.fc.0.weight"]))
         self.assertEqual(part("blk.0.post_attention_norm.weight"), blobs["blk.0.post_attention_norm.weight"].tobytes())
         self.assertEqual((t["output.weight"]["type"], t["output.weight"]["type_id"]), ("Q5_K", 13))
         self.assertEqual(part("output.weight"), blobs["output.weight"].tobytes())
@@ -156,7 +161,7 @@ class GraftTest(unittest.TestCase):
             rows = np.frombuffer(part(n), np.uint8).reshape(blobs[n].shape)
             np.testing.assert_array_equal(llama_permute(rows, heads), blobs[n])
         self.assertEqual(t["blk.0.attn_q.weight"]["type"], "Q4_K")
-        self.assertEqual(meta["gguf_graft"]["types"], {"BF16": 1, "Q4_K": 1, "Q6_K": 1, "F32": 1, "Q5_K": 1})
+        self.assertEqual(meta["gguf_graft"]["types"], {"BF16": 1, "Q4_K": 1, "Q6_K": 1, "F32": 1, "Q5_K": 1, "Q8_0": 1})
 
     def test_rejects(self):
         self.base()

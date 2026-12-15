@@ -755,6 +755,8 @@ class Drafter:
                                                 target_layer_ids=list(c["target_layer_ids"]), conv_kernel_size=0,
                                                 conv_group_size=0, selector_rank=int(c["markov_rank"]), selector_top_k=64)
         dc = self.config["dflash_config"]
+        if "block_size" not in dc and "block_size" in self.config:   # Nanbeige's names it beside dflash_config
+            dc["block_size"] = self.config["block_size"]
         if self.ubtree:
             uc = self.config["ubtree_config"]
             if (uc.get("token_factorizer") != "target_embedding_mlp" or uc.get("hidden_projection_type") != "shared"
@@ -775,9 +777,12 @@ class Drafter:
         self.final_norm = sources is not None and list(sources)[-1:] == ["final_postnorm"]
         types = list(self.config.get("layer_types", []))
         self.full = [i for i, t in enumerate(types) if t == "full_attention"] if not (self.ubtree or self.dspark) else []
-        if not self.ubtree and not self.dspark and (self.config.get("is_causal") is not False or "sliding_attention" not in types or
-                                not set(types) <= {"sliding_attention", "full_attention"}):
-            raise S.ConvertError(f"{self.dir}: only the non-causal drafter of sliding-window (and full-attention) layers is converted")
+        # Nanbeige's has only full-attention layers and leaves is_causal out (a DFlash2DraftModel's block is non-causal)
+        self.all_full = bool(types) and set(types) == {"full_attention"} and not self.config.get("sliding_window")
+        if not self.ubtree and not self.dspark and (self.config.get("is_causal", False) is not False or
+                                                    not set(types) <= {"sliding_attention", "full_attention"} or
+                                                    ("sliding_attention" not in types and not self.all_full)):
+            raise S.ConvertError(f"{self.dir}: only the non-causal drafter of sliding-window or full-attention layers is converted")
         n_features = len(targets) + self.final_norm
         if self.ubtree and set(self.config.get("layer_types", [])) != {"full_attention"}:
             raise S.ConvertError(f"{self.dir}: UBTree requires full-attention draft layers")
@@ -865,7 +870,7 @@ class Drafter:
                 **({A + "full_attention_layers": self.full} if self.full else {}),
                 A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
                 A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"]),
-                A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree or self.dspark else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
+                A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree or self.dspark or self.all_full else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
                 A + "attention.head_count_kv": int(c["num_key_value_heads"]), A + "attention.key_length": int(c["head_dim"]),
                 A + "feed_forward_length": int(c["intermediate_size"]),
                 A + "rope.freq_base": C.f32(c["rope_parameters"]["rope_theta"]), A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"])}
