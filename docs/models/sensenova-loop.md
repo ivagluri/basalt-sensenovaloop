@@ -1,9 +1,9 @@
-# SenseNova-Loop-9B (in progress)
+# SenseNova-Loop-9B
 
-A dense model with a loop (`sensenova_loop`). Runs with the same command as any model: `basalt serve PACK`. Status: it is
-ported onto Basalt's current stack as a variant of the `qwen35` adapter, but **this port has not yet been built or run on a
-GPU**. The measurements below are from the fork's earlier build (`ivagluri/basalt-small` at `81b457d8`, before the
-port), and are to be repeated on this one. There is no published pack.
+A dense model with a loop (`sensenova_loop`). Runs with the same command as any model: `basalt serve PACK`. It is ported
+onto Basalt's current stack as a variant of the `qwen35` adapter and runs on an RTX 5070 Ti; quality and speed match the
+fork's earlier build (`ivagluri/basalt-small` at `81b457d8`), as [Measured](#measured) compares. There is no published
+pack.
 
 ## Pack
 

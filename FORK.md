@@ -1,56 +1,34 @@
 # basalt-small
 
-A fork of [Basalt](https://github.com/jesdga95/basalt) that adds
-[SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B): a dense 9B model whose middle 24 layers run twice
-(56 layer passes a token) with two-stream hyper-connections. It is an experiment, not part of Basalt and not supported by
-its maintainers. The model's own project, with its code, architecture and evaluations:
-[OpenSenseNova/SenseNova-Loop](https://github.com/OpenSenseNova/SenseNova-Loop).
+A fork of [Basalt](https://github.com/jesdga95/basalt) that adds four model families Basalt doesn't run. It is an
+experiment, not part of Basalt and not supported by its maintainers. Basalt's own models are unchanged.
 
-It also adds LiquidAI's LFM3 family: [LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) with images and video, and
-LFM3-1.7B, Omni-2B and Audio-2B (Omni with images and video; neither reads or writes audio). See LFM3-VL-2B below.
-And openbmb's [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B), a mixture of experts, with its DSpark
-drafter. See MiniCPM5 below.
+| Model | What it is | Pack we use | Decode on an RTX 5070 Ti | Guide |
+| --- | --- | --- | --- | --- |
+| [SenseNova-Loop-9B](#sensenova-loop-9b) | dense 9B, middle 24 layers run twice, images and video | Q8_0 + DFlash 2, 12.0 GiB | 157 to 225 tok/s | [guide](docs/models/sensenova-loop.md) |
+| [LFM3 family](#lfm3-family) | LiquidAI's 2B models: VL-2B (images, video), 1.7B, Omni-2B, Audio-2B | Q8_0, 2.3 to 2.6 GiB | 335 tok/s | [guide](docs/models/lfm3-vl.md) |
+| [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | mixture of experts, 2.5B active, text | NVFP4 experts + DSpark, 9.3 GiB | 363 to 895 tok/s | [guide](docs/models/minicpm5.md) |
+| [Nanbeige 4.3 3B](#nanbeige-43) | dense 3B, all 22 layers run twice, text | Nanbeige's Q6_K + DFlash 2, 4.9 GiB | 148 to 600 tok/s | [guide](docs/models/nanbeige.md) |
 
-The fork is a small set of commits on Basalt's `main`. SenseNova runs as a variant of Basalt's `qwen35` adapter, and LFM3
-has its own adapter on the same loader, with gated short convolutions, sliding-window attention and sandwich norms added to
-the dense stack; MiniCPM5 has its own adapter there too, with a sigmoid router, a dense first layer and DSpark added. The
-other models in Basalt are unchanged.
+Decode ranges are the chat-to-structured-output spread with each model's drafter (`basalt-bench`, 300 W). Everything
+was built and run on Linux with CUDA 13.4, on an RTX 5070 Ti and an RTX 5060 Ti.
 
-**Status:** built and run on an RTX 5070 Ti (Linux, CUDA 13.4). Quality against BF16 matches the fork's earlier build
-(2-chunk KL divergence 0.0032, same top-1 98.24%), and so does speed (about 4,000 tokens/s reading a prompt, 46
-decoding without drafting, 71 to 106 with MTP); numbers in the [model guide](docs/models/sensenova-loop.md#measured).
-With `--drafter`, the pack carries the official DFlash 2 drafter: 157 tokens/s after a short coding prompt and 225
-after a 4,757-token one, against 46 without drafting.
-
-**LFM3-VL-2B** (with LFM3-1.7B, LFM3-Omni-2B and LFM3-Audio-2B as language models on the same engine
-model, Omni with images and video too): LiquidAI's small vision-language model, with text, images and video on one card. It
-adds gated short convolutions, sliding-window attention and sandwich norms to the dense stack, and an `lfm3_vl` tower to the
-vision encoder. Its greedy text and image descriptions match the checkpoint's reference. With 16 conversations at once it
-reads the 76-image photo test at 32.1 images/s on an RTX 5070 Ti (llama.cpp: 16.3 on the same card); one stream reads
-prompts and decodes at about llama.cpp's speed. Guide:
-[docs/models/lfm3-vl.md](docs/models/lfm3-vl.md).
-
-**MiniCPM5-15B-A2.5B**: openbmb's 15B mixture of experts (2.5B used a token), text, on one 16 GB card
-with NVFP4 experts (8.8 GiB pack), or with its experts in RAM or on a second card where the card holds less (an 8 GB card
-decodes at about 120 tokens/s; the full 524,288-token context runs on one 16 GB card). Its KL divergence against the BF16 checkpoint is 0.034, against llama.cpp's Q8_0 at
-0.031 and Q4_K_M at 0.063. On an RTX 5070 Ti it reads a 4K prompt at 14.9K tokens/s and decodes at 296 tokens/s
-(llama.cpp Q4_K_M: 9.5K and 263); with openbmb's DSpark drafter 384, 895 and 363 tokens/s on the conversation, JSON and
-essay fixtures (llama.cpp with the same drafter: 167, 530 and 146). Guide: [docs/models/minicpm5.md](docs/models/minicpm5.md).
-
-**[Nanbeige 4.3 and 4.2 3B](docs/models/nanbeige.md)** are experimental text targets on one card. The dense stack
-runs all 22 layers twice with a shared RMSNorm between passes and separate KV cells per visit. The converter offers
-a Q8_0 default, two opt-in NVFP4 variants and `--graft-gguf`, which reads Nanbeige's own quantization-trained Q6_K or
-Q4_K_M GGUF blocks into a pack, and `--drafter` for Nanbeige's DFlash 2 block drafter. Use Q6_K for 4.3 based on the
-[BF16 comparison](docs/precision/nanbeige.md). GPU validation of 4.2 is pending.
-
-## Quick start
+## Build
 
 ```sh
 git clone https://github.com/ivagluri/basalt-small && cd basalt-small
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=sensenova_loop
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="sensenova_loop;lfm3;minicpm5_moe;nanbeige"
 cmake --build build -j
 pip install -r requirements.txt
+```
 
+List only the models you want in `BASALT_MODELS`. `sensenova_loop` and `nanbeige` compile the `qwen35` adapter they run
+on without registering `qwen35` packs (add `qwen35` for those). Every pack then runs the same way:
+`bin/basalt serve PACK.basalt`.
+
+## SenseNova-Loop-9B
+
+```sh
 hf download sensenova/SenseNova-Loop-9B --revision 3cc220e9c14bd7a74813c1299765e22147b1a3d5 --local-dir models/SenseNova-Loop-9B
 hf download sensenova/SenseNova-Loop-9B-DFlash2 --local-dir models/SenseNova-Loop-9B-DFlash2
 python3 tools/convert/convert.py --checkpoint models/SenseNova-Loop-9B --drafter models/SenseNova-Loop-9B-DFlash2 --head q8 \
@@ -58,16 +36,131 @@ python3 tools/convert/convert.py --checkpoint models/SenseNova-Loop-9B --drafter
 bin/basalt serve models/SenseNova-Loop-9B-Q8_0-DFlash2.basalt
 ```
 
-`-DBASALT_MODELS=sensenova_loop` compiles the `qwen35` adapter it runs on, without registering `qwen35` packs (add
-`qwen35` to the list for those). The model guide, with the architecture and
-the measurements: [docs/models/sensenova-loop.md](docs/models/sensenova-loop.md).
+Leave out `--drafter` for a 10.9 GiB pack that drafts with the checkpoint's own MTP layer instead.
 
-## Limits
+| | Prompt | Decode, no drafting | MTP | DFlash 2 | KLD vs BF16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | ~4,000 tok/s | 46 tok/s | 71 to 106 | 157 (short prompt), 225 (4,757-token prompt) | 0.0032 (2 chunks) |
 
-- One GPU: the loop runs some layers twice, so Basalt's two-card modes are refused.
-- Images and video use the 27B's vision path and are not checked against the reference.
-- DFlash 2 after a long prompt is 6.6% slower than on the earlier upstream base (the drafter's drafts are kept less
-  often); see [Open](docs/models/sensenova-loop.md#open).
+KLD is a two-chunk first look (same top-1 98.24%). These match the fork's earlier build. Numbers: [model guide](docs/models/sensenova-loop.md#measured).
+
+### Notes
+
+- What it is: a dense 9B whose middle 24 layers run twice (56 layer passes a token), with two-stream
+  hyper-connections. It runs as a variant of Basalt's `qwen35` adapter. The model's own project:
+  [OpenSenseNova/SenseNova-Loop](https://github.com/OpenSenseNova/SenseNova-Loop).
+- One GPU only: the loop runs some layers twice, so Basalt's two-card modes are refused.
+- Images and video use the 27B's vision path. They describe correctly but are not checked token for token against the
+  reference.
+- Open: DFlash 2 after a long prompt is 6.6% slower than on the earlier upstream base (the drafter's drafts are kept
+  less often); see [Open](docs/models/sensenova-loop.md#open).
+
+## LFM3 family
+
+```sh
+hf download LiquidAI/LFM3-VL-2B --local-dir models/LFM3-VL-2B
+python3 tools/convert/convert.py --checkpoint models/LFM3-VL-2B --name "LFM3-VL-2B" --out models/LFM3-VL-2B-Q8_0.basalt
+bin/basalt serve models/LFM3-VL-2B-Q8_0.basalt
+```
+
+LFM3-1.7B, LFM3-Omni-2B and LFM3-Audio-2B convert with the same command.
+
+| Pack | Size | KLD vs BF16 | Decode | Photo test, 16 at once |
+| --- | ---: | ---: | ---: | ---: |
+| LFM3-VL-2B Q8_0 | 2.63 GiB | 0.0024 | 335 tok/s | 32.1 images/s (llama.cpp: 16.3) |
+
+One stream reads prompts and decodes at about llama.cpp's speed. Numbers: [model guide](docs/models/lfm3-vl.md#measurements).
+
+### Notes
+
+- One engine model runs all four. VL-2B and Omni-2B read text, images and video; 1.7B and Audio-2B are text. Neither
+  Omni nor Audio reads or writes audio here: Basalt has no audio input or output, so they run as language models.
+- It adds gated short convolutions, sliding-window attention and sandwich norms to the dense stack, and an `lfm3_vl`
+  tower to the vision encoder. Greedy text and image descriptions match the checkpoint's reference.
+- Q8_0 stays the pack: `--mlp-nvfp4` (KLD 0.100) and Liquid's own 4-bit GGUF (0.141) both lose far more.
+- No drafting (`--spec 0`).
+
+## MiniCPM5-15B-A2.5B
+
+```sh
+hf download openbmb/MiniCPM5-15B-A2.5B --revision 7fb38b9e --local-dir models/MiniCPM5-15B-A2.5B
+hf download openbmb/MiniCPM5-15B-A2.5B-DSpark --local-dir models/MiniCPM5-15B-A2.5B-DSpark
+python3 tools/convert/convert.py --checkpoint models/MiniCPM5-15B-A2.5B --drafter models/MiniCPM5-15B-A2.5B-DSpark \
+    --name "MiniCPM5-15B-A2.5B NVFP4 DSpark" --out models/MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt
+bin/basalt serve models/MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt
+```
+
+Leave out `--drafter` for an 8.8 GiB pack. On Linux the expert rounding takes about 35 minutes.
+
+| | Prompt 4k | Decode conv / struct / prose | KLD vs BF16 |
+| --- | ---: | ---: | ---: |
+| this pack, no drafter | 14,920 | 296 / 282 / 296 | 0.034 |
+| this pack with DSpark | 14,007 | 384 / 895 / 363 | 0.034 |
+| llama.cpp Q4_K_M | 9,489 | 263 (tg128) | 0.063 |
+| llama.cpp Q4_K_M with DSpark | | 167 / 530 / 146 | |
+
+llama.cpp's Q8_0 scores KLD 0.031. Numbers: [model guide](docs/models/minicpm5.md#measurements).
+
+### Notes
+
+- openbmb's 15B mixture of experts (2.5B used a token), text only. The routed experts are NVFP4; everything else Q8_0.
+- It fits one 16 GB card whole. Where the card holds less (an 8 GB card, or the full 524,288-token context), the
+  experts' tier keeps the rest in RAM or on a second card: an 8 GB card decodes at about 120 tok/s, and the full context
+  runs on one 16 GB card.
+- It has its own adapter on the dense stack, which gains a sigmoid router, a dense first layer and the DSpark drafter
+  (a block drafter with a Markov head).
+
+## Nanbeige 4.3
+
+```sh
+# the BF16 model, Nanbeige's GGUF quants and its drafter
+hf download Nanbeige/Nanbeige4.3-3B --local-dir models/Nanbeige4.3-3B
+hf download Nanbeige/Nanbeige4.3-3B-GGUF --include "*Q6_K.gguf" --local-dir models/Nanbeige4.3-3B-GGUF
+hf download Nanbeige/Nanbeige4.3-3B-Dflash2 --local-dir models/Nanbeige4.3-3B-Dflash2
+
+# 1. a Q8_0 pack with the drafter, from the BF16 model
+python3 tools/convert/convert.py --checkpoint models/Nanbeige4.3-3B --drafter models/Nanbeige4.3-3B-Dflash2 \
+    --out models/Nanbeige4.3-3B-Q8_0.basalt
+# 2. the same pack with Nanbeige's Q6_K weights in place of ours
+python3 tools/convert/convert.py --graft-gguf models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q6_K.gguf \
+    --base models/Nanbeige4.3-3B-Q8_0.basalt --out models/Nanbeige4.3-3B-Q6_K.basalt
+
+bin/basalt serve models/Nanbeige4.3-3B-Q6_K.basalt
+```
+
+For the smaller tier, download `*Q4_K_M.gguf` and graft that instead. Step 1's pack also runs on its own (Q8_0).
+
+| Pack | Size | KLD vs BF16 | Decode tok/s: chat / structured, with drafter | Without drafter |
+| --- | ---: | ---: | ---: | ---: |
+| Q8_0 | 5.5 GiB | 0.011 | | 85 |
+| Q6_K (recommended) | 4.9 GiB | 0.014 | 166 / 600 | 87 |
+| Q4_K_M | 4.1 GiB | 0.080 | 214 / 690 | 115 |
+
+Sizes include the 0.94 GiB drafter. RTX 5070 Ti at 300 W; KLD is the 20-chunk WikiText-2 screen. Full numbers:
+[model guide](docs/models/nanbeige.md) and [precision](docs/precision/nanbeige.md). 4.2 converts the same way
+(without GGUF or drafter) but has not run on a GPU.
+
+### Why it's done this way
+
+- **Nanbeige's quants, not ours.** Nanbeige trained its Q6_K and Q4_K_M for their formats (quantization-aware
+  distillation and RL) and stored them as GGUF. Rounding the BF16 model to 4 bits ourselves loses far more: NVFP4 scored
+  KLD 0.23 and agreed with BF16 on the top token 80% of the time, against Q4_K_M's 0.08 and 88%. Their training only
+  fits their own formats, so converting their weights to NVFP4 lands back at 0.17 to 0.19. The `--nvfp4` and
+  `--mlp-nvfp4` options remain for comparison.
+- **This model is sensitive to rounding.** Even the trained 4-bit tiers sit near 0.08 KLD, likely because every weight
+  is read twice per token.
+- **Why graft.** `--graft-gguf` copies the GGUF's blocks into our pack byte for byte. llama.cpp stores the q and k rows of
+  each attention head in a different order (for its rotary layout), so the graft puts those rows back. Nanbeige folded
+  scales into the norm weights, so the norms come from the GGUF too. The token embedding and the drafter stay from the
+  Q8_0 pack: Nanbeige did not retrain the embedding, and the engine reads it as BF16.
+- **Which kernel runs the K-quants.** The engine runs Q4_K, Q5_K and Q6_K on the same MMQ kernels it uses for Q8_0. The
+  alternative, MMVQ, is faster for one token at a time (Q6_K 115 tok/s without the drafter instead of 87) but slower
+  once the drafter verifies several tokens at once (Q6_K structured 475 instead of 600). Picking the kernel by window
+  size would make a token's result depend on how many tokens share its window, which Basalt avoids, so MMQ runs
+  everything.
+- **The drafter.** Nanbeige's DFlash 2 drafter reads five of the 44 layer passes (1, 10, 22, 32, 40) and drafts 7
+  tokens a block. It needed only converter changes: all its layers attend the whole context and its config leaves
+  `is_causal` out. Greedy output with it matches decoding without it, and batched sessions match a session alone.
 
 ## What the fork changes in Basalt
 
@@ -105,6 +198,11 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   (peer, experts in RAM and on the SSD, tiers pinned) and DeepSeek V4.1 Flash UD-IQ1_M (peer, RAM and SSD); GLM-5.3-Flash,
   which has no published pack, on its tiny test pack (`tools/convert/glm5next_tiny_pack.py`).
 
+- For Nanbeige (`src/models/nanbeige`, `serve/models/nanbeige.py`, `tools/convert/checkpoint_nanbeige.py`): the dense
+  stack repeats the whole layer stack with the output norm between passes; the qwen35 loader accepts Q4_K, Q5_K and
+  Q6_K projections (run on MMQ, as Q8_0); the converter's `Drafter` accepts a DFlash 2 drafter of only full-attention
+  layers; `--graft-gguf` copies a Nanbeige GGUF's blocks into a pack. Each is off for the models above.
+
 ## Keeping up with Basalt
 
 The fork is Basalt's release plus its own commits. At an upstream point release it takes (not necessarily every one),
@@ -116,6 +214,7 @@ production image. Upstream commits are not cherry-picked, and upstream is not me
 
 ## Licences and credits
 
-Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova). The implementation follows the checkpoint's
-own remote code. MiniCPM5-15B-A2.5B and its DSpark drafter are Apache-2.0 (openbmb); the port follows transformers'
-`minicpm5_moe` and llama.cpp's DSpark (MIT).
+Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova); the implementation follows the checkpoint's
+own remote code. LiquidAI's LFM3 models are under the LFM Open License v1.0. MiniCPM5-15B-A2.5B and its DSpark drafter
+are Apache-2.0 (openbmb); the port follows transformers' `minicpm5_moe` and llama.cpp's DSpark (MIT). Nanbeige 4.3,
+its GGUF quants and its DFlash 2 drafter are Apache-2.0 (Nanbeige).
