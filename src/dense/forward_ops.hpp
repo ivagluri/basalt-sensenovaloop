@@ -12,7 +12,6 @@
 #include "basalt/kernels/short_conv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -54,9 +53,6 @@ namespace wg = kernels::wgemm;
 // kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
 // which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
 static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
-// K-quant matrices in decode windows: llama.cpp's MMVQ on plain q8_1 rows (native_mmvq), which streams their blocks at a
-// larger share of the bandwidth than MMQ's tiles; prompt chunks read them through MMQ. The activations go to m.ws.x8.
-static inline bool on_mmvq(int type) { return type == kTypeQ4K || type == kTypeQ5K || type == kTypeQ6K; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
 static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
@@ -72,10 +68,6 @@ static inline const void* wact(Model& m, const float* x, int type, int64_t cols,
     if (on_wg(type)) {
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
-    }
-    if (on_mmvq(type)) {
-        kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
-        return m.ws.x8;
     }
     prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
     return m.ws.x8;
@@ -135,10 +127,6 @@ static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t 
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
-    if (on_mmvq(l.type)) {
-        kernels::native_mmvq(l.type, l.w, xq, y, l.cols, l.rows, T, s);
-        return;
-    }
     prefill::mmq::Product p;
     p.w = l.w;
     p.type = l.type;
