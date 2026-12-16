@@ -64,6 +64,8 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
                 win_kda(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else if (L.kind == Mixer::Gdn) {
                 win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
+            } else if (L.kind == Mixer::Mla) {
+                win_mla(m, L, st.kc[(size_t) m.attn_index[(size_t) il]], T, s);
             } else if (L.kind == Mixer::ShortConv) {
                 win_conv(m, st, L, m.conv_index[(size_t) il], T, s);
             } else if (g.attn_windowed()) {

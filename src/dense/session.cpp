@@ -93,6 +93,17 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     for (int i = 0; i < m.n_attn; ++i) {
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
+        if (g.mla_layers() > 0) {   // (make_model refuses streaming and quantized cells for MLA)
+            st.kc.push_back((uint16_t*) cache((uint64_t) g.mla_row() * 2, (uint64_t) near_cells));
+            st.vc.push_back(nullptr);
+            q8.cs = st.pooled.stride();
+            st.kq.push_back(q8);
+            if (!st.kc.back()) {
+                err = m.o.arch + ": the latent cells do not fit the session's arena";
+                return false;
+            }
+            continue;
+        }
         if (n_far > 0) far_view(st.far_kv.back());
         if (m.o.kv_quantized()) {
             const bool f4 = m.o.kv_fp4;
@@ -159,7 +170,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.picks = st.arena.take<int32_t>(kWindow);
     }
     st.n_keep = st.arena.take<int32_t>(4);
-    if (!st.n_keep || (ng && !st.gdn) || (m.n_conv && !st.conv) || (!st.kc.empty() && !m.o.kv_quantized() && !st.vc.back())) {
+    if (!st.n_keep || (ng && !st.gdn) || (m.n_conv && !st.conv) || (!st.kc.empty() && !m.o.kv_quantized() && g.mla_layers() == 0 && !st.vc.back())) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }

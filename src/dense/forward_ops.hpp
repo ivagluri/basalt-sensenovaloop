@@ -11,6 +11,7 @@
 #include "basalt/kernels/kda_front.hpp"
 #include "basalt/kernels/kda_norm.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mla_latent.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/short_conv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -397,6 +398,28 @@ static inline void win_kda(Model& m, SessionState& st, const Layer& L, int gi, i
     prod_add(m, L.out, wact(m, b.y, L.out.type, VD, T, s), b.x, T, s);
 }
 
+// An MLA layer's window (Mixer::Mla): the query's and the latent's down projections in one product, the head gates' logits
+// from the normed rows, the rows' cells (the latent normed, the key's rope dims turned) at the window's cells, q_b, the
+// absorbed query heads, the attention over each row's cells up to its own, the heads' values gated, the output product.
+// `cells`: the layer's FP16 latent cells (kernels/mla_latent.hpp).
+static inline void win_mla(Model& m, const Layer& L, uint16_t* cells, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    MlaScratch& a = b.mla;
+    const int H = g.n_embd, qr = g.mla_q_rank, nh = g.n_head;
+    const float scale = 1.0f / std::sqrt((float) (g.mla_nope + g.mla_rope));
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.mla.qkv_a.type, H, T, g.eps, s);
+    prod(m, L.mla.qkv_a, xq, a.down, T, s);
+    kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, T, nh, H, s);
+    kernels::mla::prep(a.down, qr + g.mla_row(), T, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.pos0, g.mla_theta, a.qa,
+                       cells, s);
+    prod(m, L.mla.q_b, wact(m, a.qa, L.mla.q_b.type, qr, T, s), a.qb, T, s);
+    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s);
+    kernels::mla::attend(a.qcur, cells, b.pos0, T, nh, (int) m.o.max_context, scale, a.work, a.olat, s);
+    kernels::mla::heads_out(a.olat, L.mla.v_b.w, a.gate, T, nh, g.mla_v, a.out, s);
+    prod_add(m, L.o, wact(m, a.out, L.o.type, (int64_t) nh * g.mla_v, T, s), b.x, T, s);
+}
+
 /// A KDA window's commit of its first n rows into the slot: the delta rule replayed in place from the fronts the window
 /// kept, the conv history the last 3 of [history | its q|k|v rows 0 .. n-1].
 static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s) {
@@ -442,6 +465,9 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     ra.k = K;
     ra.weight_scale = g.moe_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
+    ra.groups = g.moe_groups;
+    ra.groups_used = g.moe_groups_used;
+    ra.n_embd = H;
     const int tile = chunk ? moe_tile(g) : kMoeTile;   // a prompt chunk within moe::group's pairs; a decode window as before
     // experts a tier places: its tables (a window's off the card handed to the host, a prompt's staged on the card first)
     TierExperts* tier = L.tier_layer >= 0 ? m.tier : nullptr;
@@ -453,6 +479,7 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
         const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
+        else if (H != 2048) kernels::router_logits_bf16(x, L.router, n, ra, ms.logits, s);   // ld == E: no shared gate row
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         if (g.moe_sigmoid) kernels::router_select(ms.logits, L.router_bias, n, ra, ms.idx, ms.wgt, s);
         else kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
@@ -799,6 +826,29 @@ static inline void chunk_kda(Model& m, SessionState& st, const Layer& L, int gi,
     cudaMemcpyAsync(hist, b.kext + (size_t) T * C, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
     kernels::kda_norm(b.y, b.z, L.gamma, b.y, T * HV, S, g.eps, s);
     chunk_residual(m, L.out, b.y, VD, T, s);
+}
+
+// An MLA layer's prompt chunk, as its window; `cells_only`: the chunk's cells alone (a last layer nothing reads). A text
+// chunk's first row position is its first cell (no images: the rope positions are the cells), so b.pos is both.
+static inline void chunk_mla(Model& m, const Layer& L, uint16_t* cells, int T, cudaStream_t s, bool cells_only = false) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    MlaScratch& a = b.mla;
+    const int H = g.n_embd, qr = g.mla_q_rank, nh = g.n_head;
+    const float scale = 1.0f / std::sqrt((float) (g.mla_nope + g.mla_rope));
+    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    chunk_act(m, b.xn, L.mla.qkv_a.type, H, T, s);
+    gemm(m, L.mla.qkv_a, a.down, T, s);
+    kernels::mla::prep(a.down, qr + g.mla_row(), T, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.pos, g.mla_theta, a.qa,
+                       cells, s);
+    if (cells_only) return;
+    kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, T, nh, H, s);
+    chunk_act(m, a.qa, L.mla.q_b.type, qr, T, s);
+    gemm(m, L.mla.q_b, a.qb, T, s);
+    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s);
+    kernels::mla::attend(a.qcur, cells, b.pos, T, nh, (int) m.o.max_context, scale, a.work, a.olat, s);
+    kernels::mla::heads_out(a.olat, L.mla.v_b.w, a.gate, T, nh, g.mla_v, a.out, s);
+    chunk_residual(m, L.o, a.out, (int64_t) nh * g.mla_v, T, s);
 }
 
 // ---- sandwich norms (prompt chunks)
