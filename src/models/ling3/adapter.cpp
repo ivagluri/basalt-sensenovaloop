@@ -30,16 +30,17 @@ const qwen35::Variant kVariant = [] {
     return v;
 }();
 
-/// `<tool_call>NAME` then per argument `\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>`, then `\n</tool_call>` (the
-/// checkpoint's chat template: a value that is not a string as JSON).
+/// `<tool_call>NAME` and a newline, then per argument `<arg_key>K</arg_key>\n<arg_value>V</arg_value>` with nothing
+/// between two of them, then `\n</tool_call>`: a call as the checkpoint's chat template writes one back (a value that
+/// is not a string as JSON).
 program::grammar::ToolForm tool_form_ling3() {
     program::grammar::ToolForm f;
     f.call_open = "<tool_call>";
     f.call_close = "\n</tool_call>";
     f.fn_open = "";
-    f.fn_mid = "\n<arg_key>";
+    f.fn_mid = "\n";
     f.fn_close = "";
-    f.param_open = "\n<arg_key>";
+    f.param_open = "<arg_key>";
     f.param_mid_text = f.param_mid_value = "</arg_key>\n<arg_value>";
     f.param_close = "</arg_value>";
     f.text_end = "</arg_value>";

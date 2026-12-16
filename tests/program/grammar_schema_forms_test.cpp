@@ -143,6 +143,39 @@ void test_wrapperless_tool_form() {
     set_tool_form(saved);
 }
 
+// A call whose name ends at a newline and whose parameters follow one another with nothing between them (Ling's, as its
+// chat template writes a call back): <tool_call>N\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>..\n</tool_call>
+void test_newline_tool_form() {
+    const ToolForm saved = tool_form();
+    ToolForm f;
+    f.call_open = "<tool_call>";
+    f.call_close = "\n</tool_call>";
+    f.fn_mid = "\n";
+    f.param_open = "<arg_key>";
+    f.param_mid_text = f.param_mid_value = "</arg_key>\n<arg_value>";
+    f.param_close = "</arg_value>";
+    f.text_end = "</arg_value>";
+    f.trigger = "<tool_call>";
+    set_tool_form(f);
+    std::string err;
+    const std::string tools = R"([
+        {"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}},
+        {"name":"ping","parameters":{"type":"object","properties":{}}}
+    ])";
+    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
+    CHECK(g && err.empty());
+    if (g) {
+        const std::string city = "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>";
+        CHECK(call_ok(g, city + "\n</tool_call>"));
+        CHECK(call_ok(g, city + "<arg_key>days</arg_key>\n<arg_value>2</arg_value>\n</tool_call>"));
+        CHECK(call_ok(g, "<tool_call>ping\n\n</tool_call>"));
+        CHECK(!pre(g, "<tool_call>get_weather\n<arg_key><arg_key>"));           // a parameter's opening is written once
+        CHECK(!pre(g, "<tool_call>get_weather<arg_key>"));                       // the name ends at its newline
+        CHECK(!pre(g, city + "<arg_key>days</arg_key>\n<arg_value>x"));          // an integer is digits
+    }
+    set_tool_form(saved);
+}
+
 void test_shared_block_tool_form() {
     // calls_share_block = true accepts adjacent and newline-separated calls inside one block
     const ToolForm saved = tool_form();
