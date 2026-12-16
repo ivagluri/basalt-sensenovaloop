@@ -136,7 +136,32 @@ __global__ void kda_hist_shift_kernel(float* __restrict__ hist, const float* __r
     }
 }
 
+// block (chunk of a row's values, segment): the segment's rows' fronts, then their q|k|v rows, to its own store
+__global__ void kda_keep_segs_kernel(const SegRow* __restrict__ segs, const SegDst* __restrict__ dst, size_t off,
+                                     const float* __restrict__ fronts, const float* __restrict__ x, int front, int c) {
+    const SegRow sg = segs[blockIdx.y];
+    if (sg.n <= 1) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < front) {
+        const float* f = fronts + (size_t) sg.row0 * front + i;
+        float* o = dst[blockIdx.y].h + off + i;
+        for (int j = 0; j < sg.n; ++j) o[(size_t) j * front] = f[(size_t) j * front];
+    } else if (i < front + c) {
+        const float* r = x + (size_t) sg.row0 * c + (i - front);
+        float* o = dst[blockIdx.y].qkv + off + (i - front);
+        for (int j = 0; j < sg.n; ++j) o[(size_t) j * c] = r[(size_t) j * c];
+    }
+}
+
 }  // namespace
+
+void kda_keep_segs(const SegRow* segs, const SegDst* dst, int n_segs, size_t off, const float* fronts, const float* x,
+                   int n_heads, int hc, cudaStream_t stream) {
+    if (n_segs <= 0 || n_heads <= 0 || hc <= 0) return;
+    const int n = n_heads * hc, front = 4 * n + 2 * n_heads, c = 3 * n;
+    kda_keep_segs_kernel<<<dim3((unsigned) ((front + c + 255) / 256), (unsigned) n_segs), 256, 0, stream>>>(segs, dst, off, fronts, x,
+                                                                                                         front, c);
+}
 
 void kda_hist_shift(float* hist, const float* rows, int n, int c, cudaStream_t stream) {
     if (n <= 0 || c <= 0) return;

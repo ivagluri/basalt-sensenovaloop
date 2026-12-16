@@ -197,6 +197,38 @@ void run_segs(int n_heads, uint64_t seed) {
         hist_ok = hist_ok && std::memcmp(&after[slot + st], want.data(), want.size() * sizeof(float)) == 0;
         cudaFree(d_own);
     }
+    // the rows a segment of several keeps for its commit: its fronts and its q|k|v rows in its own store, at an offset
+    {
+        const size_t off = 7, cap = 4, store = off + cap * (front + C);
+        std::vector<basalt::kernels::SegDst> dst(S);
+        std::vector<float*> d_store(S);
+        for (int k = 0; k < S; ++k) {
+            cudaMalloc(&d_store[(size_t) k], store * sizeof(float));
+            cudaMemset(d_store[(size_t) k], 0, store * sizeof(float));
+            dst[(size_t) k] = {d_store[(size_t) k] + cap * front, d_store[(size_t) k], nullptr, nullptr};
+        }
+        basalt::kernels::SegDst* d_dst = nullptr;
+        cudaMalloc(&d_dst, S * sizeof(basalt::kernels::SegDst));
+        cudaMemcpy(d_dst, dst.data(), S * sizeof(basalt::kernels::SegDst), cudaMemcpyHostToDevice);
+        basalt::kernels::kda_keep_segs(d_tab, d_dst, S, off, d_fr, d_x, n_heads, hc, 0);
+        cudaDeviceSynchronize();
+        bool keep_ok = true;
+        for (int k = 0; k < S; ++k) {
+            const std::vector<float> got = host(d_store[(size_t) k], store);
+            std::vector<float> want(store, 0.0f);
+            if (T[k] > 1) {
+                const std::vector<float> f = host(d_fr + (size_t) row0[k] * front, (size_t) T[k] * front);
+                std::memcpy(&want[off], f.data(), f.size() * sizeof(float));
+                std::memcpy(&want[off + cap * front], &x[(size_t) row0[k] * C], (size_t) T[k] * C * sizeof(float));
+            }
+            keep_ok = keep_ok && same(got, want);
+            cudaFree(d_store[(size_t) k]);
+        }
+        cudaFree(d_dst);
+        char w[160];
+        std::snprintf(w, sizeof w, "%d heads, segments: a segment of several rows keeps its fronts and rows, a one-row one nothing", n_heads);
+        check(keep_ok, w);
+    }
     char what[160];
     std::snprintf(what, sizeof what, "%d heads, segments: each segment's fronts are its own call's", n_heads);
     check(fronts_ok, what);

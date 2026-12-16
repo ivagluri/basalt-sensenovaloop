@@ -59,8 +59,8 @@ static inline void win_mla(Model& m, const Layer& L, uint16_t* cells, int64_t cs
 }
 
 /// A KDA window's commit of its first n rows into the slot: the delta rule replayed in place from the fronts the window
-/// kept, the conv history moved on its q|k|v rows 0 .. n-1 (the window's rows, or the session's segment of a batch
-/// window's, from st.rec_row).
+/// kept, the conv history moved on its q|k|v rows 0 .. n-1: a lone window's rows in the window scratch, a batch
+/// window's segment in the session's own store (st.rec_own), which windows of other sessions leave alone.
 static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s) {
     const Geometry& g = m.g;
     const WindowScratch& b = m.ws;
@@ -68,8 +68,10 @@ static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s)
     const size_t ff = kda_front_floats(g);
     for (int gi = 0; gi < m.n_gdn; ++gi) {
         float* state = st.gdn + (size_t) gi * st.gdn_floats;
-        const float* rows = b.rec_qkv + ((size_t) gi * (m.rows + 3) + 3 + (size_t) st.rec_row) * C;
-        kernels::kda_scan(state, b.rec_h + ((size_t) gi * m.rows + (size_t) st.rec_row) * ff, nullptr, n, HV, S, S, s);
+        const float* own = st.rec_own ? st.kda_pend + (size_t) gi * kWindow * kda_pend_floats(g) : nullptr;
+        const float* fronts = own ? own : b.rec_h + (size_t) gi * m.rows * ff;
+        const float* rows = own ? own + (size_t) kWindow * ff : b.rec_qkv + ((size_t) gi * (m.rows + 3) + 3) * C;
+        kernels::kda_scan(state, fronts, nullptr, n, HV, S, S, s);
         kernels::kda_hist_shift(state + (size_t) HV * S * S, rows, n, C, s);
     }
 }
@@ -79,9 +81,9 @@ static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s)
 // A KDA layer's batch window: win_kda over several sessions' rows. The products take every row at once; the fronts and
 // the delta rule read each segment's history and state from the device table (b.btab->first), so the captured graph
 // serves any sessions. A one-row segment's state and history are written in place (SessionState::state_written); a
-// longer segment's stay as they were for its commit, which reads its rows from the shared scratch (rec_row): as for
-// GDN, it must come before the next window runs.
-static inline void batch_kda(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, cudaStream_t s) {
+// longer segment's stay as they were for its commit, and its fronts and raw rows go to its session's own store
+// (kda_pend, through b.btab->sdst), so a window the session sits out leaves them alone.
+static inline void batch_kda(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels(), VD = g.value_width(), HV = g.gdn_v_heads, SD = g.gdn_state;
@@ -93,6 +95,8 @@ static inline void batch_kda(Model& m, const Layer& L, int gi, size_t gdn_floats
     kernels::kda_front_segs(x, b.btab->first, S, (size_t) gi * gdn_floats + (size_t) HV * SD * SD, L.conv, b.kf, L.dt, L.ssm_a,
                             b.kb, fr, rows, HV, SD, s);
     kernels::kda_scan_segs(b.btab->first, S, (size_t) gi * gdn_floats, fr, b.y, HV, SD, SD, s);
+    if (max_n > 1)   // (a window of one-row segments keeps nothing; the graph's key holds the segments' most rows)
+        kernels::kda_keep_segs(b.btab->first, b.btab->sdst, S, (size_t) gi * kWindow * kda_pend_floats(g), fr, x, HV, SD, s);
     kernels::kda_norm(b.y, b.z, L.gamma, b.y, rows * HV, SD, g.eps, s);
     prod_add(m, L.out, wact(m, b.y, L.out.type, VD, rows, s), b.x, rows, s);
 }

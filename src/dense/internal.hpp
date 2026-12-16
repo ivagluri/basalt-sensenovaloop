@@ -73,6 +73,8 @@ struct BatchTable {
 
 /// A KDA row's front (kernels::kda_front_rows): q, k, v and the decay ([h_v S] each), then a beta and a dot(q, k) a head.
 inline size_t kda_front_floats(const Geometry& g) { return 4 * (size_t) g.value_width() + 2 * (size_t) g.gdn_v_heads; }
+/// A KDA row a session keeps until its commit (SessionState::kda_pend): its front and its raw q|k|v.
+inline size_t kda_pend_floats(const Geometry& g) { return kda_front_floats(g) + (size_t) g.conv_channels(); }
 
 /// An MLA layer's rows (Mixer::Mla, kernels/mla_latent.hpp): the down projections' [q_a | latent | rope], q_a normed, q_b's
 /// heads, the absorbed query heads, the latent outputs, the gate logits, the heads' values, and attend's partial sums.
@@ -318,6 +320,11 @@ struct SessionState {
     // a decode window's inputs (B x) per short-convolution layer until its commit ([layer][kWindow][n_embd]): the session's
     // own, so a window of other sessions between this one and its commit leaves them alone
     float* conv_pend = nullptr;
+    // a batch window's rows of this session per KDA layer until its commit ([layer]: [kWindow] fronts, then [kWindow] raw
+    // q|k|v rows): the session's own, as conv_pend. rec_own: the commit reads them (the last window was a batch window
+    // and this session's segment held more than one row; a one-row segment is written in place)
+    float* kda_pend = nullptr;
+    bool rec_own = false;
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory

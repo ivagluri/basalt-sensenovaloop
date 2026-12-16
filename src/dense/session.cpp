@@ -43,6 +43,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
+    if (ng && g.kda_layers() > 0) st.kda_pend = st.arena.take<float>(ng * kWindow * kda_pend_floats(g));
     st.conv_floats = g.short_conv_layers() > 0 ? (size_t) g.n_embd * (g.conv_taps - 1) : 0;
     if (m.n_conv) st.conv = st.arena.take<float>((size_t) m.n_conv * st.conv_floats);
     if (m.n_conv) st.conv_pend = st.arena.take<float>((size_t) m.n_conv * kWindow * g.n_embd);

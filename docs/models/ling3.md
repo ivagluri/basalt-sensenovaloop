@@ -81,16 +81,13 @@ every slot's tokens equal its run alone (`tools/batch_identity.py`):
 
 - The together numbers count the wall time from the first request to the last one's end, prompts included. 64 slots
   give under 7 times one slot; where the rest goes has not been profiled.
-- `--diag-batch-check` passes while every session runs every window. A session that sits a window out after a window
-  of several rows comes back with a wrong KDA state: its commit reads rows of the shared scratch that the later window
-  overwrote. Served decoding without a drafter runs one row a window, which is written in place.
+- `--diag-batch-check` passes (224 windows of 4 sessions, and a 10,243-token prompt read beside their rounds). A
+  session keeps a batch window's rows of its own until its commit, 32 MiB a slot (a slot's own buffers are 124 MiB).
 - The RTX 5060 Ti gives other last bits than the RTX 5070 Ti from the same build (greedy output leaves the references at
   different near-ties); the cause has not been looked for.
 
 ## Open
 
-- A batch window's rows of several per session kept past the next window (the batch check's sitting-out case), which
-  the UBTree drafter will need.
 - Experts off the card: the adapter opts into the dense stack's expert tier (RAM, a second card in `--gpu-mode peer`),
   but neither has been run on this model.
 - Prompts of 32k and 128k against a reference; the UBTree drafter.
