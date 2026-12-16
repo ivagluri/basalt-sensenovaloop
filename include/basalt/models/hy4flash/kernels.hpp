@@ -81,9 +81,6 @@ void mla_query(const void* w_kb, const float* q, const float* kv_raw, const floa
 void mla_query(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                int ring, float* qcur, uint8_t* cache, void* stream);
 
-/// ids[h * rows + t] = t * heads + h: the (token, head) rows of a [token][head][k] array in head-major order; bounds[h] = h * rows
-/// for h <= heads (each head an "expert" of an MMQ product).
-void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream);
 
 /// One Q8_0 matrix of a multi-matrix decode launch (`q8x_mmvq`): same bits as kernels::native_q8_0_mmvq.
 constexpr int kQ8xMats = 4;

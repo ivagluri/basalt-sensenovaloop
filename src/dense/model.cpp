@@ -93,7 +93,7 @@ static void take_mla(const Geometry& g, Arena& a, size_t rows, int64_t max_cells
     m.olat = a.take<float>(rows * nh * kernels::mla::kLatent);
     m.gate = a.take<float>(rows * nh);
     m.out = a.take<float>(rows * nh * (size_t) g.mla_v);
-    m.work = a.take<float>(kernels::mla::attend_scratch_floats(g.n_head, (int) max_cells));
+    m.work = a.take<float>(kernels::mla::attend_scratch_floats(g.n_head, (int) max_cells, (int) rows));
 }
 
 int Geometry::kda_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Kda); }
@@ -281,7 +281,7 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
     if (g.mla_layers() > 0)
-        f += W * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context) + 8 * 64;
+        f += W * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context, (int) W) + 8 * 64;
     if (g.kda_layers() > 0)   // KDA: per layer the conv's past rows and the window's q|k|v, and the fronts, until the commit
         f += (size_t) g.kda_layers() * ((W + 3) * (size_t) g.conv_channels() + W * kda_front_floats(g)) +
              W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + 4 * 64;
@@ -314,8 +314,8 @@ size_t chunk_bytes(const Geometry& g, size_t T, int64_t max_context) {
                                         : 0;
     const size_t conv = g.short_conv_layers() ? T * 4 * H * 4 + 2 * 256 : 0;
     const size_t kda = g.kda_layers() ? ((T + 3) * C + T * kda_front_floats(g) + 3 * T * VD + T * HV) * 4 + 6 * 256 : 0;
-    const size_t mla = g.mla_layers() ? (T * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context)) * 4 +
-                                            8 * 256
+    const size_t mla = g.mla_layers() ? (T * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context, (int) T)) * 4 +
+                                            mla_heads_bytes(g, T) + 8 * 256
                                       : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     const size_t hc = g.hc_streams ? T * 2 * H * 2 + T * kernels::kHc2Coef * 4 + 2 * 256 : 0;   // the streams, coefficients
@@ -498,14 +498,19 @@ bool Model::ready_products(std::string& err) {
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->f, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->mla.qkv_a, &Lp->mla.q_b,
                                 &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
-    for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
-        if (!prefill::mmq::fits(l->type, l->rows)) {
-            err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
+    const auto tile = [&](const Linear& l, int64_t rows) {
+        if (!l.w || l.type == kTypeF8 || l.type == kTypeNvfp4Planes) return true;   // none, or the window gemm's, not MMQ's
+        if (!prefill::mmq::fits(l.type, rows)) {
+            err = o.arch + ": the products have no tile for a " + std::to_string(rows) + "-row matrix";
             return false;
         }
-        prefill::mmq::load(l->type, l->rows);
-    }
+        prefill::mmq::load(l.type, rows);
+        return true;
+    };
+    for (const Linear* l : ls)
+        if (!tile(*l, l->rows)) return false;
+    for (const Layer* Lp : all)   // an MLA layer's per-head products: a head's matrix is a launch's group
+        if (!tile(Lp->mla.k_b, kernels::mla::kLatent) || !tile(Lp->mla.v_b, g.mla_v)) return false;
     if (g.attn_layers() > 0) kernels::gqa_warmup();
     return true;
 }
@@ -571,6 +576,9 @@ bool Model::ensure_chunk(std::string& err) {
     }
     if (gg.mla_layers()) {
         take_mla(gg, pre_arena, T, o.max_context, b.mla);
+        b.mla.xq = pre_arena.take_bytes(mla_heads_xq_bytes(gg, T));
+        b.mla.ids = pre_arena.take<int32_t>(T * (size_t) gg.n_head);
+        b.mla.bounds = pre_arena.take<int32_t>((size_t) gg.n_head + 1);
         pre_arena.rewind(phase);
     }
     if (gg.kda_layers()) {

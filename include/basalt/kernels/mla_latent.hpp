@@ -5,7 +5,9 @@
 //
 //   prep      a row's q_a normed (its own rows), its latent normed and its key dims turned, into its cell
 //   query     the rows' query heads: k_b . q_nope then q_rope turned, [T][heads][kLatent + kRope]
-//   attend    each row over cells [0, its own] (causal), in chunks of 64 cells merged in order: the latent output
+//   attend    each row over cells [0, its own] (causal): the latent output. Up to kWindowRows rows (a decode window) in
+//             chunks of 64 cells merged in order; more rows (a prompt's chunk) on the tensor cores (mla_mma.cuh: the
+//             query and the weights in fp16, so its rows differ from the window's in the last bits)
 //   heads_out each head's latent output through v_b, times the sigmoid of its gate logit
 //
 // k_b and v_b are Q8_0 blocks (34 bytes a 32 values): k_b [heads][kLatent][nope], v_b [heads][v][kLatent].
@@ -20,12 +22,12 @@ constexpr int kLatent = 512;
 constexpr int kRope = 64;
 constexpr int kRow = kLatent + kRope;    ///< a cell's values
 constexpr int kMaxCells = 131072;        ///< the cells attend takes (2,048 chunks of 64, what its merge of 2 heads a block holds)
-constexpr int kRowGroup = 8;             ///< rows attend runs at once at most (its partial sums' scratch)
-/// The rows attend runs at once over `max_cells` cells: kRowGroup up to 8,192 cells, fewer past it (the scratch of a
+constexpr int kWindowRows = 8;           ///< the most rows a call runs in chunks (more: the tensor-core kernel)
+/// The rows attend runs at once over `max_cells` cells: kWindowRows up to 8,192 cells, fewer past it (the scratch of a
 /// launch stays that of 8 rows of 8,192 cells), 1 from 65,536 on.
 constexpr int row_group(int max_cells) {
-    const int n_ch = (max_cells + 63) / 64, g = kRowGroup * 128 / (n_ch > 0 ? n_ch : 1);
-    return g > kRowGroup ? kRowGroup : g < 1 ? 1 : g;
+    const int n_ch = (max_cells + 63) / 64, g = kWindowRows * 128 / (n_ch > 0 ? n_ch : 1);
+    return g > kWindowRows ? kWindowRows : g < 1 ? 1 : g;
 }
 
 /// x: [T] rows of ld floats, q_a (q_rank values) then the latent's raw kLatent + kRope. q_out [T][q_rank]: q_a normed by
@@ -36,10 +38,11 @@ void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const 
           const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes = 0);
 
 /// q: [T][heads][nope + kRope] (q_b's rows). qcur [T][heads][kRow]: k_b[h] . q_nope, then q_rope turned at pos[3 t].
+/// k_b null: the caller's own product left the first kLatent of each row (a prompt's chunk), the turned part alone here.
 void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream);
 
-/// The scratch attend takes: floats.
-size_t attend_scratch_floats(int heads, int max_cells);
+/// The scratch attend takes for calls of up to max_rows rows: floats.
+size_t attend_scratch_floats(int heads, int max_cells, int max_rows = kWindowRows);
 
 /// o_lat [T][heads][kLatent]: row t (cell first[0] + t) over cells 0 .. first[0] + t, softmax of scale * (qcur . cell).
 /// max_cells: the session's cells (at most kMaxCells), which sizes the launch (chunks past a row's cell are empty and the
@@ -48,7 +51,7 @@ size_t attend_scratch_floats(int heads, int max_cells);
 void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int T, int heads, int max_cells, float scale,
             float* scratch, float* o_lat, void* stream, int64_t cell_bytes = 0);
 
-/// y [T][heads][v]: sigmoid(gate[t][h]) * (v_b[h] . o_lat[t][h]).
+/// y [T][heads][v]: sigmoid(gate[t][h]) * (v_b[h] . o_lat[t][h]). v_b null: y holds the caller's products, gated in place.
 void heads_out(const float* o_lat, const void* v_b, const float* gate, int T, int heads, int v, float* y, void* stream);
 
 }  // namespace basalt::kernels::mla

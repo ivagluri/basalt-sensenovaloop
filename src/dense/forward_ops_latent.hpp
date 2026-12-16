@@ -98,7 +98,31 @@ static inline void chunk_kda(Model& m, SessionState& st, const Layer& L, int gi,
     chunk_residual(m, L.out, b.y, VD, T, s);
 }
 
-// An MLA layer's prompt chunk, as its window; `cells_only`: the chunk's cells alone (a last layer nothing reads). A text
+// A prompt chunk's product per head, the heads one launch's groups: y[t][h] (ld_y floats a row) = w[h] ([rows][cols]) .
+// x[t][h][0 .. cols) (ld_x floats a row)
+static inline void heads_product(Model& m, const Linear& l, const float* x, int64_t ld_x, int64_t cols, int64_t rows, float* y,
+                                 int64_t ld_y, int T, cudaStream_t s) {
+    const MlaScratch& a = m.cs.mla;
+    const int64_t n = (int64_t) T * m.g.n_head;
+    prefill::mmq::quantize(x, a.ids, a.xq, l.type, cols, ld_x, n, s);
+    prefill::mmq::Product p;
+    p.w = l.w;
+    p.type = l.type;
+    p.w_rows = rows;
+    p.w_cols = cols;
+    p.expert_bytes = prefill::mmq::matrix_bytes(l.type, rows, cols);
+    p.n = m.g.n_head;
+    p.xq = a.xq;
+    p.bounds = a.bounds;
+    p.ids = a.ids;
+    p.total_rows = n;
+    p.max_rows = T;
+    p.dst = y;
+    p.ld_dst = ld_y;
+    m.mmq_chunk->run(p, s);
+}
+
+// An MLA layer's prompt chunk, as its window (its per-head products one launch each); `cells_only`: the chunk's cells alone (a last layer nothing reads). A text
 // chunk's first row position is its first cell (no images: the rope positions are the cells), so b.pos is both.
 static inline void chunk_mla(Model& m, const Layer& L, uint16_t* cells, int64_t cs, int T, cudaStream_t s, bool cells_only = false) {
     const Geometry& g = m.g;
@@ -115,9 +139,12 @@ static inline void chunk_mla(Model& m, const Layer& L, uint16_t* cells, int64_t 
     kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, T, nh, H, s);
     chunk_act(m, a.qa, L.mla.q_b.type, qr, T, s);
     gemm(m, L.mla.q_b, a.qb, T, s);
-    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s);
+    prefill::mmq::head_major(a.ids, a.bounds, nh, T, s);
+    heads_product(m, L.mla.k_b, a.qb, g.mla_nope + g.mla_rope, g.mla_nope, kernels::mla::kLatent, a.qcur, kernels::mla::kRow, T, s);
+    kernels::mla::query(a.qb, nullptr, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s);
     kernels::mla::attend(a.qcur, cells, b.pos, T, nh, (int) m.o.max_context, scale, a.work, a.olat, s, cs);
-    kernels::mla::heads_out(a.olat, L.mla.v_b.w, a.gate, T, nh, g.mla_v, a.out, s);
+    heads_product(m, L.mla.v_b, a.olat, kernels::mla::kLatent, kernels::mla::kLatent, g.mla_v, a.out, g.mla_v, T, s);
+    kernels::mla::heads_out(a.olat, nullptr, a.gate, T, nh, g.mla_v, a.out, s);
     chunk_residual(m, L.o, a.out, (int64_t) nh * g.mla_v, T, s);
 }
 

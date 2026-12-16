@@ -142,6 +142,12 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
     }
 }
 
+__global__ void head_major_kernel(int32_t* ids, int32_t* bounds, int heads, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < heads * rows) ids[i] = (i % rows) * heads + i / rows;
+    if (i <= heads) bounds[i] = i * rows;
+}
+
 __global__ void iota_kernel(int32_t* dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = (int32_t) i;
@@ -472,6 +478,13 @@ void iota(int32_t* dst, int64_t n, void* stream) {
     if (n <= 0) return;
     iota_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(dst, n);
     ck(cudaGetLastError(), "iota");
+}
+
+void head_major(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream) {
+    if (heads <= 0 || rows < 0) return;
+    const int64_t n = (int64_t) heads * rows > heads ? (int64_t) heads * rows : heads + 1;
+    head_major_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(ids, bounds, heads, rows);
+    ck(cudaGetLastError(), "head_major");
 }
 
 }  // namespace basalt::prefill::mmq

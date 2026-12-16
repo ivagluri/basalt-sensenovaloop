@@ -6,6 +6,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include <limits>
 
@@ -73,9 +74,14 @@ void clamp_windows(dense::BlockDrafter& d, int64_t max_context) {
 }
 
 
+// The bytes the prompt products (MMQ) read past a matrix whose rows are not whole 256 values (upload zeroes them).
+uint64_t past_bytes(const TensorInfo& t) {
+    namespace mmq = prefill::mmq;
+    return !t.shape.empty() && mmq::supported((int) t.type) ? mmq::read_past_bytes((int) t.type, (int64_t) t.shape[0]) : 0;
+}
 // The device bytes a weight takes: its payload in its card's weight block, 256-byte aligned (load_weights carves every
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
-uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
+uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + past_bytes(t) + 255) & ~(uint64_t) 255; }
 
 // Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
@@ -1017,8 +1023,10 @@ void* Loaded::take(uint64_t bytes, const std::string& name, std::string& err) {
 }
 
 void* Loaded::upload(const GgufFile& gg, const TensorInfo& t, std::string& err) {
-    void* d = take(tensor_payload_bytes(t), t.name, err);
+    const uint64_t past = past_bytes(t);
+    void* d = take(tensor_payload_bytes(t) + past, t.name, err);
     if (!d) return nullptr;
+    if (past) cudaMemset((uint8_t*) d + tensor_payload_bytes(t), 0, past);
     queue(gg, t, d);
     dev_bytes_ += tensor_payload_bytes(t);
     return d;
