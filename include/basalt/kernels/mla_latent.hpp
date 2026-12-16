@@ -19,8 +19,14 @@ namespace basalt::kernels::mla {
 constexpr int kLatent = 512;
 constexpr int kRope = 64;
 constexpr int kRow = kLatent + kRope;    ///< a cell's values
-constexpr int kMaxCells = 8192;          ///< the cells attend's merge takes at once (128 chunks of 64)
-constexpr int kRowGroup = 8;             ///< rows attend runs at once (its partial sums' scratch)
+constexpr int kMaxCells = 131072;        ///< the cells attend takes (2,048 chunks of 64, what its merge of 2 heads a block holds)
+constexpr int kRowGroup = 8;             ///< rows attend runs at once at most (its partial sums' scratch)
+/// The rows attend runs at once over `max_cells` cells: kRowGroup up to 8,192 cells, fewer past it (the scratch of a
+/// launch stays that of 8 rows of 8,192 cells), 1 from 65,536 on.
+constexpr int row_group(int max_cells) {
+    const int n_ch = (max_cells + 63) / 64, g = kRowGroup * 128 / (n_ch > 0 ? n_ch : 1);
+    return g > kRowGroup ? kRowGroup : g < 1 ? 1 : g;
+}
 
 /// x: [T] rows of ld floats, q_a (q_rank values) then the latent's raw kLatent + kRope. q_out [T][q_rank]: q_a normed by
 /// q_norm. The latent normed by kv_norm and the rope dims turned at pos[3 t] go to cell `first[0] + t` of `cache` (FP16,
@@ -36,7 +42,8 @@ void query(const float* q, const void* k_b, const int32_t* pos, float theta, int
 size_t attend_scratch_floats(int heads, int max_cells);
 
 /// o_lat [T][heads][kLatent]: row t (cell first[0] + t) over cells 0 .. first[0] + t, softmax of scale * (qcur . cell).
-/// max_cells: the session's cells (at most kMaxCells), which sizes the launch (chunks past a row's cell are empty).
+/// max_cells: the session's cells (at most kMaxCells), which sizes the launch (chunks past a row's cell are empty and the
+/// merge stops at the row's own chunk: a row's bits and its cost do not depend on max_cells).
 /// heads: 8 or 16 (or a multiple of 16).
 void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int T, int heads, int max_cells, float scale,
             float* scratch, float* o_lat, void* stream, int64_t cell_bytes = 0);

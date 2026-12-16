@@ -1,7 +1,8 @@
 // tests/kernels/mla_latent_parity.cpp - the dense stack's latent attention kernels (kernels/mla_latent.hpp) against a CPU
 // reference in double: prep (the q_a rows, the cells), query, attend and heads_out, for rows appended at cells that cross
-// the 64-cell chunks and the 8-row groups, up to the last cell; and the same bits when the cells sit `cell_bytes` apart
-// in a pooled range (other caches' bytes between them left alone).
+// the 64-cell chunks and the row groups, past 8,192 cells (fewer rows a launch, fewer heads a merge block) up to the
+// last cell of 131,072; the same bits when the cells sit `cell_bytes` apart in a pooled range (other caches' bytes
+// between them left alone), and whatever the cells the launch is sized for.
 #include "basalt/kernels/mla_latent.hpp"
 
 #include <cuda_fp16.h>
@@ -89,8 +90,8 @@ double angle(int pos, int i, float theta) {
     return (double) ((float) pos * inv);
 }
 
-/// `P` cells already in the cache, `T` rows appended; `max_cells` sizes the launch.
-void run(int heads, int P, int T, int max_cells, uint64_t seed) {
+/// `P` cells already in the cache, `T` rows appended; `max_cells` sizes the launch. Returns attend's rows.
+std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
     constexpr int qr = 256, nope = 128, v = 128;
     constexpr float eps = 1e-6f, theta = 6e6f;
     const int ld = qr + kRow, n_cells = P + T;
@@ -145,7 +146,10 @@ void run(int heads, int P, int T, int max_cells, uint64_t seed) {
         mla::query(d_qb, d_kb, d_pos + (size_t) P * 3, theta, T, heads, nope, d_qcur, 0);
         mla::attend(d_qcur, (const uint16_t*) d_cache, d_firstP, T, heads, max_cells, scale, d_work, d_olat, 0, cs);
         mla::heads_out(d_olat, d_vb, d_gate, T, heads, v, d_y, 0);
-        check(cudaDeviceSynchronize() == cudaSuccess, "the kernels run");
+        const cudaError_t launched = cudaGetLastError(), ran = cudaDeviceSynchronize();
+        if (launched != cudaSuccess || ran != cudaSuccess)
+            std::printf("  launch: %s, run: %s\n", cudaGetErrorString(launched), cudaGetErrorString(ran));
+        check(launched == cudaSuccess && ran == cudaSuccess, "the kernels launch and run");
         const std::vector<uint8_t> raw = host(d_cache, bytes);
         cells[form].resize((size_t) n_cells * kRow);
         bool gaps = true;
@@ -232,6 +236,7 @@ void run(int heads, int P, int T, int max_cells, uint64_t seed) {
     for (void* p : {(void*) d_x, (void*) d_qn, (void*) d_kvn, (void*) d_qb, (void*) d_gate, (void*) d_kb, (void*) d_vb, (void*) d_pos,
                     (void*) d_first0, (void*) d_firstP, (void*) d_qa, (void*) d_qcur, (void*) d_olat, (void*) d_y, (void*) d_work})
         cudaFree(p);
+    return olat[0];
 }
 
 }  // namespace
@@ -247,10 +252,17 @@ int main() {
         int P, T, max_cells;
     };
     // a lone first row; rows from an empty cache past a chunk; rows across a chunk's end; a row at each side of it; more rows
-    // than a group; the last cells of the widest launch
+    // than a group; rows across cell 8,192 (4 rows a launch); the merge of 8 heads a block (2 rows a launch) and of 4
     for (const Case c : {Case{0, 1, 4096}, Case{0, 65, 4096}, Case{62, 3, 4096}, Case{63, 1, 256}, Case{64, 1, 256},
-                         Case{200, 17, 4096}, Case{mla::kMaxCells - 9, 9, mla::kMaxCells}})
+                         Case{200, 17, 4096}, Case{8183, 9, 8192}, Case{8190, 5, 16384}, Case{30000, 3, 32768}, Case{60000, 2, 65536}})
         for (int heads : {16, 8}) run(heads, c.P, c.T, c.max_cells, seed++);
+    run(16, mla::kMaxCells - 2, 2, mla::kMaxCells, seed++);   // the last cells of the widest launch (a row a launch)
+    for (int heads : {16, 8}) {   // the same rows whatever the launch is sized for
+        const std::vector<float> a = run(heads, 200, 17, 4096, 99), b = run(heads, 200, 17, 32768, 99),
+                                 c = run(heads, 200, 17, mla::kMaxCells, 99);
+        check(same(a, b) && same(a, c), heads == 16 ? "16 heads: attend's bits do not depend on max_cells"
+                                                    : "8 heads: attend's bits do not depend on max_cells");
+    }
     if (g_failures) {
         std::printf("MLA LATENT PARITY: %d FAILURES\n", g_failures);
         return 1;
