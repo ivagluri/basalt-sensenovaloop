@@ -77,10 +77,16 @@ every slot's tokens equal its run alone (`tools/batch_identity.py`):
 
 | slots | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tok/s together | 369 | 603 | 937 | 1,315 | 1,671 | 2,053 | 2,485 |
+| tok/s together, 256 tokens each | 369 | 603 | 937 | 1,315 | 1,671 | 2,053 | 2,485 |
+| tok/s together, 512 tokens each | 371 | 629 | | 1,370 | | 2,245 | 2,666 |
+| ms a decode step, steady | 2.7 | 3.0 | | 5.6 | | 12.9 | 22.3 |
 
-- The together numbers count the wall time from the first request to the last one's end, prompts included. 64 slots
-  give under 7 times one slot; where the rest goes has not been profiled.
+- The together numbers count the wall time from the first request to the last one's end, prompts and admission
+  included; the steady step is the time the second 256 tokens took (the 512-token run less the 256-token run).
+- A step costs about 2.4 ms plus 0.31 ms a conversation, so many slots approach about 3,200 tok/s and 64 slots give 7.8
+  times one slot's steady rate. Not profiled by layer. An estimate of why: one conversation reads 9 of a layer's 128
+  experts a step and 64 read nearly all of them (3.6 GiB), and each conversation's KDA states are 18 MiB read and
+  written a step, so a 64-slot step moves about 7 GiB.
 - `--diag-batch-check` passes (224 windows of 4 sessions, and a 10,243-token prompt read beside their rounds). A
   session keeps a batch window's rows of its own until its commit, 32 MiB a slot (a slot's own buffers are 124 MiB).
 
@@ -109,6 +115,6 @@ card's row: one run):
 ## Open
 
 - The smallest card: how little VRAM the model starts with, and the speed there.
-- Where the time goes with many slots (64 slots give under 7 times one).
+- A per-layer profile of a many-slot step (the estimate above is not measured).
 - Prompts of 32k and 128k against a reference; the UBTree drafter.
 - For a short prompt the KDA layers are now the largest share of the time.
