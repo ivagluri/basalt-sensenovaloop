@@ -123,6 +123,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "lfm3":
         from serve.models.lfm3 import Lfm3
         return Lfm3()
+    if arch == "ling3":
+        from serve.models.ling3 import Ling3
+        return Ling3()
     if arch == "minicpm5_moe":
         from serve.models.minicpm5 import MiniCPM5
         return MiniCPM5()
