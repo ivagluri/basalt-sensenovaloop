@@ -4,7 +4,10 @@
 // latent MQA chunk (mqa_chunk.cuh) and merges a row's chunks in order with no sink, row_group(max_cells) rows a launch
 // pair. The merge runs as many heads a block (16, 8, 4 or 2) as have their chunks' weights in the shared memory a kernel
 // takes without asking (a head's sums run over its chunks in order whatever the block holds, so the bits are the same).
+// More than kWindowRows rows (a prompt's chunk) take the tensor-core kernel (mla_mma.cuh), a block per row and 16 heads,
+// each row's span filled here.
 #include "basalt/kernels/mla_latent.hpp"
+#include "basalt/kernels/mla_mma.cuh"
 #include "basalt/kernels/mqa_chunk.cuh"
 
 #include <cuda_fp16.h>
@@ -85,12 +88,14 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const float* __restrict
     extern __shared__ float qn[];   // the head's nope values
     const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
     const float* qh = q + ((size_t) t * heads + h) * (nope + kRope);
-    for (int i = tid; i < nope; i += kThreads) qn[i] = qh[i];
-    __syncthreads();
     float* out = qcur + ((size_t) t * heads + h) * kRow;
-    const size_t row_bytes = (size_t) nope / 32 * 34;
-    const uint8_t* kh = k_b + (size_t) h * kLatent * row_bytes;
-    for (int r = tid; r < kLatent; r += kThreads) out[r] = q8_dot(kh + (size_t) r * row_bytes, qn, nope);
+    if (k_b) {
+        for (int i = tid; i < nope; i += kThreads) qn[i] = qh[i];
+        __syncthreads();
+        const size_t row_bytes = (size_t) nope / 32 * 34;
+        const uint8_t* kh = k_b + (size_t) h * kLatent * row_bytes;
+        for (int r = tid; r < kLatent; r += kThreads) out[r] = q8_dot(kh + (size_t) r * row_bytes, qn, nope);
+    }
     if (tid < kRope / 2) {
         float a, b;
         turn(qh[nope + 2 * tid], qh[nope + 2 * tid + 1], tid, (float) pos[3 * t], theta, a, b);
@@ -179,13 +184,18 @@ __global__ void __launch_bounds__(128) heads_out_kernel(const float* __restrict_
                                                         const float* __restrict__ gate, int heads, int v, float* __restrict__ y) {
     __shared__ float lat[kLatent];
     const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const float g = 1.0f / (1.0f + expf(-gate[(size_t) t * heads + h]));
+    float* yh = y + ((size_t) t * heads + h) * v;
+    if (!v_b) {   // the products are the caller's
+        for (int r = tid; r < v; r += blockDim.x) yh[r] *= g;
+        return;
+    }
     const float* l = o_lat + ((size_t) t * heads + h) * kLatent;
     for (int i = tid; i < kLatent; i += blockDim.x) lat[i] = l[i];
     __syncthreads();
-    const float g = 1.0f / (1.0f + expf(-gate[(size_t) t * heads + h]));
     const size_t row_bytes = (size_t) kLatent / 32 * 34;
     const uint8_t* vh = v_b + (size_t) h * v * row_bytes;
-    for (int r = tid; r < v; r += blockDim.x) y[((size_t) t * heads + h) * v + r] = g * q8_dot(vh + (size_t) r * row_bytes, lat, kLatent);
+    for (int r = tid; r < v; r += blockDim.x) yh[r] = g * q8_dot(vh + (size_t) r * row_bytes, lat, kLatent);
 }
 
 }  // namespace
@@ -203,14 +213,27 @@ void query(const float* q, const void* k_b, const int32_t* pos, float theta, int
         q, (const uint8_t*) k_b, pos, theta, heads, nope, qcur);
 }
 
-size_t attend_scratch_floats(int heads, int max_cells) {
+size_t attend_scratch_floats(int heads, int max_cells, int max_rows) {
     const size_t n_ch = (size_t) (max_cells + mqa::kChunk - 1) / mqa::kChunk;
-    return (size_t) row_group(max_cells) * heads * n_ch * (kLatent + 2);
+    // the tensor-core kernel's inputs after the chunks' sums: each row's first cell and count, then the heads' sinks
+    const size_t spans = max_rows > kWindowRows ? 2 * (size_t) max_rows + (size_t) heads : 0;
+    return (size_t) row_group(max_cells) * heads * n_ch * (kLatent + 2) + spans;
 }
 
 namespace {
 
 constexpr size_t kPlainSmem = 48 * 1024;   // what a kernel takes without asking
+
+// row t attends cells 0 .. first[0] + t, and no head has a sink
+__global__ void spans_kernel(const int32_t* __restrict__ first, int T, int heads, int32_t* __restrict__ firsts,
+                             int32_t* __restrict__ counts, float* __restrict__ sinks) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < T) {
+        firsts[i] = 0;
+        counts[i] = first[0] + i + 1;
+    }
+    if (i < heads) sinks[i] = -INFINITY;
+}
 
 template <int HB> bool merge_fits(int n_ch) { return (size_t) mqa::merge_scratch_floats(HB, n_ch) * sizeof(float) <= kPlainSmem; }
 
@@ -230,6 +253,19 @@ void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int 
     float* op = scratch;
     float* ml = scratch + (size_t) rows * heads * n_ch * kLatent;
     const int hb = heads % 16 == 0 ? 16 : 8;
+    if (T > kWindowRows && hb == 16) {   // a prompt's chunk, on the tensor cores where the card gives the kernel its shared memory
+        static mma_f16::MmaSmemCache ready;
+        if (mma_f16::mma_smem_ready(ready, mla_mma::attend_kernel<mla_mma::F16Cells, 1>, mla_mma::smem<1>())) {
+            int32_t* firsts = reinterpret_cast<int32_t*>(scratch + (size_t) rows * heads * n_ch * (kLatent + 2));
+            int32_t* counts = firsts + T;
+            float* sinks = reinterpret_cast<float*>(counts + T);
+            const int n = T > heads ? T : heads;
+            spans_kernel<<<(n + 255) / 256, 256, 0, s>>>(first, T, heads, firsts, counts, sinks);
+            mla_mma::attend_kernel<mla_mma::F16Cells, 1><<<dim3((unsigned) (heads / 16), (unsigned) T), 256, mla_mma::smem<1>(), s>>>(
+                qcur, cache, firsts, counts, nullptr, 0, nullptr, sinks, heads, scale, 0, (int64_t) units * kCellUnit, o_lat);
+            return;
+        }
+    }
     for (int t0 = 0; t0 < T; t0 += rows) {
         const int n = T - t0 < rows ? T - t0 : rows;
         // qcur and o_lat are the whole window's: the group's rows are read and written at t0 .. t0 + n - 1

@@ -146,4 +146,9 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
 
+/// A product per head as one launch: rows [t][h] (t < rows, h < heads) grouped by head, each head an "expert" with
+/// `rows` rows. ids[h * rows + t] = t * heads + h (heads * rows of them: quantize's and Product's ids) and
+/// bounds[h] = h * rows for h <= heads.
+void head_major(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream);
+
 }  // namespace basalt::prefill::mmq

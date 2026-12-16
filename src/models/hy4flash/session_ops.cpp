@@ -155,7 +155,7 @@ void Session::heads_product(const DevTensor* w, const float* x, int x_head_strid
     if (!win(R) && R <= arows_ && mmq::built() && mmq::fits(w->type, rows)) {
         if (loaded_.insert({(int) w->type + 100 * card_, rows}).second) mmq::load(w->type, rows);
         // every head is an "expert" of the product with the R rows of the step: one quantisation and one launch for all heads
-        head_major_ids(heads_ids_, heads_bounds_, H, R, stream_);
+        mmq::head_major(heads_ids_, heads_bounds_, H, R, stream_);
         const size_t mat = mmq::matrix_bytes(w->type, rows, k);
         mmq::quantize(x, heads_ids_, mmq_xq_, w->type, k, x_head_stride, (int64_t) H * R, stream_);
         mmq::Product p;

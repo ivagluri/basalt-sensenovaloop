@@ -128,7 +128,7 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
     cudaMalloc(&d_qcur, (size_t) T * heads * kRow * sizeof(float));
     cudaMalloc(&d_olat, (size_t) T * heads * kLatent * sizeof(float));
     cudaMalloc(&d_y, (size_t) T * heads * v * sizeof(float));
-    cudaMalloc(&d_work, mla::attend_scratch_floats(heads, max_cells) * sizeof(float));
+    cudaMalloc(&d_work, mla::attend_scratch_floats(heads, max_cells, T) * sizeof(float));
 
     // the cells end to end, then `stride` bytes apart with 0xff (FP16 NaNs) between them
     const int64_t stride = 3 * (int64_t) kRow * 2 + 16;
@@ -232,7 +232,28 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
                  e_y = rel_err(y[0], ref_y);
     std::snprintf(what, sizeof what, "%d heads, %d + %d cells of %d: query %.2e, attend %.2e, heads_out %.2e", heads, P, T, max_cells, e_q,
                   e_o, e_y);
-    check(e_q < 1e-5 && e_o < 1e-4 && e_y < 1e-4, what);
+    // more rows than a window's on 16 heads run on the tensor cores: the query and the weights in FP16
+    const double tol = T > mla::kWindowRows && heads % 16 == 0 ? 2e-3 : 1e-4;
+    check(e_q < 1e-5 && e_o < tol && e_y < tol, what);
+    // the halves a prompt's chunk takes around its own products: the turned part of a query row beside the caller's latent
+    // part, and the gate over the caller's output rows
+    {
+        const std::vector<float> q_all = host(d_qcur, (size_t) T * heads * kRow);
+        std::vector<float> q_lat = q_all, ones(gate.size(), 1e4f);
+        for (size_t r = 0; r < (size_t) T * heads; ++r)
+            for (int i = kLatent; i < kRow; ++i) q_lat[r * kRow + (size_t) i] = -7.0f;
+        float* d_q2 = dev(q_lat);
+        float* d_ones = dev(ones);
+        mla::query(d_qb, nullptr, d_pos + (size_t) P * 3, theta, T, heads, nope, d_q2, 0);
+        mla::heads_out(d_olat, d_vb, d_ones, T, heads, v, d_y, 0);      // sigmoid(1e4) is 1: the products alone
+        mla::heads_out(d_olat, nullptr, d_gate, T, heads, v, d_y, 0);
+        cudaDeviceSynchronize();
+        std::snprintf(what, sizeof what, "%d heads, %d + %d cells: query's turned part and the gate alone give the whole kernels' bits",
+                      heads, P, T);
+        check(same(host(d_q2, q_all.size()), q_all) && same(host(d_y, y[1].size()), y[1]), what);
+        cudaFree(d_q2);
+        cudaFree(d_ones);
+    }
     for (void* p : {(void*) d_x, (void*) d_qn, (void*) d_kvn, (void*) d_qb, (void*) d_gate, (void*) d_kb, (void*) d_vb, (void*) d_pos,
                     (void*) d_first0, (void*) d_firstP, (void*) d_qa, (void*) d_qcur, (void*) d_olat, (void*) d_y, (void*) d_work})
         cudaFree(p);
@@ -252,14 +273,16 @@ int main() {
         int P, T, max_cells;
     };
     // a lone first row; rows from an empty cache past a chunk; rows across a chunk's end; a row at each side of it; more rows
-    // than a group; rows across cell 8,192 (4 rows a launch); the merge of 8 heads a block (2 rows a launch) and of 4
+    // than a group; rows across cell 8,192 (4 rows a launch); the merge of 8 heads a block (2 rows a launch) and of 4. More
+    // than a window's rows on 16 heads are a prompt's chunk, on the tensor cores: from an empty cache, and across its tiles of
+    // 32 cells deep in a cache
     for (const Case c : {Case{0, 1, 4096}, Case{0, 65, 4096}, Case{62, 3, 4096}, Case{63, 1, 256}, Case{64, 1, 256},
-                         Case{200, 17, 4096}, Case{8183, 9, 8192}, Case{8190, 5, 16384}, Case{30000, 3, 32768}, Case{60000, 2, 65536}})
+                         Case{200, 17, 4096}, Case{1015, 40, 4096}, Case{8183, 9, 8192}, Case{8190, 5, 16384}, Case{30000, 3, 32768}, Case{60000, 2, 65536}})
         for (int heads : {16, 8}) run(heads, c.P, c.T, c.max_cells, seed++);
     run(16, mla::kMaxCells - 2, 2, mla::kMaxCells, seed++);   // the last cells of the widest launch (a row a launch)
-    for (int heads : {16, 8}) {   // the same rows whatever the launch is sized for
-        const std::vector<float> a = run(heads, 200, 17, 4096, 99), b = run(heads, 200, 17, 32768, 99),
-                                 c = run(heads, 200, 17, mla::kMaxCells, 99);
+    for (int heads : {16, 8}) {   // a window's rows are the same whatever the launch is sized for
+        const std::vector<float> a = run(heads, 200, 7, 4096, 99), b = run(heads, 200, 7, 32768, 99),
+                                 c = run(heads, 200, 7, mla::kMaxCells, 99);
         check(same(a, b) && same(a, c), heads == 16 ? "16 heads: attend's bits do not depend on max_cells"
                                                     : "8 heads: attend's bits do not depend on max_cells");
     }

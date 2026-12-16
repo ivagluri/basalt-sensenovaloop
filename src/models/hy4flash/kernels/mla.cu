@@ -1,6 +1,7 @@
 // src/models/hy4flash/kernels/mla.cu - the absorbed MLA of Hy4-flash over a window or chunk of rows: the per-head Q8_0
 // products, the query and cache-row preparation, and the attention over the shared latent with a per-head sink. A row's
 // result does not depend on the other rows or on how many there are.
+#include "basalt/kernels/mla_mma.cuh"
 #include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/mqa_chunk.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
@@ -442,7 +443,10 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
 // A block per row and 16 heads, 8 warps. The row's cells go through shared memory 32 at a time, as fp16 (a BF16 latent row is
 // exact in fp16 within its range); S = Q K^T and O += P V run on mma.m16n8k16 with the scaled query and the probabilities in
 // fp16, accumulated in fp32, as llama.cpp's flash attention does. The softmax is a running one, the sink its first element.
-constexpr int kMmaCells = 32, kLd = 584, kPLd = 40;   // smem row strides in fp16 elements (avoid bank conflicts)
+namespace mla_mma = basalt::kernels::mla_mma;
+using mla_mma::kLd;
+using mla_mma::kMmaCells;
+using mla_mma::kPLd;
 
 // the FP16 MMA inlines and the BF16 / FP8 -> fp16 conversions Basalt's attention kernels share (the wider inputs
 // saturate to fp16's finite range, which for these cache rows is all they can hold anyway)
@@ -473,159 +477,13 @@ __device__ __forceinline__ uint4 half8(const uint8_t*, uint4 v, int ch) {
     return make_uint4(e4m3x2_to_h2(v.x & 0xffffu, s), e4m3x2_to_h2(v.x >> 16, s), e4m3x2_to_h2(v.y & 0xffffu, s), e4m3x2_to_h2(v.y >> 16, s));
 }
 
-// G groups of 16 heads a block share each tile of cells (the cells are the row's for every head: one load, one conversion);
-// every output element sums its products in the same order whatever G is, so the groups only change how the work is shared.
-template <int G> constexpr size_t mma_smem() {
-    return (size_t) (16 * G * kLd + kMmaCells * kLd + 16 * G * kPLd) * 2 + (2 * 16 * G * 32 + 2 * 16 * G) * sizeof(float);
-}
-template <typename C, int G>
-__global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict__ qcur, const C* __restrict__ cache, const int32_t* __restrict__ firsts,
-                                                         const int32_t* __restrict__ counts, const int32_t* __restrict__ cells, int cells_stride,
-                                                         const int32_t* __restrict__ fill, const float* __restrict__ sinks, MlaArgs a, int ring,
-                                                         float* __restrict__ o_lat) {
-    extern __shared__ __align__(16) unsigned char smraw[];
-    constexpr int W = 576, M = 16 * G;
-    uint16_t* qh = (uint16_t*) smraw;
-    uint16_t* ks = qh + M * kLd;
-    uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = (float*) (ph + M * kPLd);   // [2][M][32]
-    float* alpha_s = sp + 2 * M * 32;
-    float* l_s = alpha_s + M;
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int t = blockIdx.y, h0 = blockIdx.x * M;
-    const int n = counts[t], first = firsts[t];
-    const int32_t* cl = cells && !(fill && fill[t] > 0) ? cells + (size_t) t * cells_stride : nullptr;
-    for (int i = tid; i < M * W; i += 256) {
-        const int h = i / W, e = i - h * W;
-        qh[h * kLd + e] = __half_as_ushort(__float2half_rn(qcur[((size_t) t * a.heads + h0) * W + i] * a.scale));
-    }
-    // the softmax: a warp keeps 2G heads
-    float m[2 * G], l[2 * G];
-#pragma unroll
-    for (int hh = 0; hh < 2 * G; ++hh) {
-        m[hh] = sinks[h0 + w * 2 * G + hh];
-        l[hh] = 1.f;
-    }
-    if (tid < M) l_s[tid] = 1.f;
-    // O: a warp keeps the 16 heads of group rg and 64G latent dimensions
-    float acc[8 * G][4];
-#pragma unroll
-    for (int j = 0; j < 8 * G; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
-    const int id = lane >> 3, r8 = lane & 7, rg = w % G, dq = w / G;
-    // S: a warp takes the heads of group rg, half kh of the 576 dimensions and G tiles of 8 cells from cell 8G cp
-    const int kh = (w / G) & 1, cp = w / (2 * G);
-    // a thread's share of a tile, loaded a tile ahead: the next tile's reads are in flight while this one computes
-    constexpr int kPer = kMmaCells * (W / 8) / 256;
-    uint4 pre[kPer];
-    auto fetch = [&](int j0) {
-        const int tn = min(kMmaCells, n - j0);
-#pragma unroll
-        for (int k = 0; k < kPer; ++k) {
-            const int i = tid + k * 256, c = i / (W / 8), ch = i - c * (W / 8);
-            pre[k] = make_uint4(0, 0, 0, 0);
-            if (c < tn) {
-                const int j = j0 + c;
-                const int cell = cl ? cl[j] : ring ? (first + j) % ring : first + j;
-                pre[k] = fetch8(cache, (size_t) cell, ch);
-            }
-        }
-    };
-    fetch(0);
-    for (int j0 = 0; j0 < n; j0 += kMmaCells) {
-        const int tn = min(kMmaCells, n - j0);
-        __syncthreads();
-#pragma unroll
-        for (int k = 0; k < kPer; ++k) {
-            const int i = tid + k * 256, c = i / (W / 8), ch = i - c * (W / 8);
-            *reinterpret_cast<uint4*>(ks + c * kLd + ch * 8) = half8(cache, pre[k], ch);
-        }
-        __syncthreads();
-        if (j0 + kMmaCells < n) fetch(j0 + kMmaCells);
-        {
-            float c[G][4];
-#pragma unroll
-            for (int nt = 0; nt < G; ++nt) c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.f;
-            for (int kk = 0; kk < 9; ++kk) {
-                const int kb = (kh * 18 + kk * 2) * 16;
-                uint32_t b[G][4];
-#pragma unroll
-                for (int nt = 0; nt < G; ++nt) ldsm4(b[nt], ks + ((cp * G + nt) * 8 + r8) * kLd + kb + id * 8);
-#pragma unroll
-                for (int s2 = 0; s2 < 2; ++s2) {
-                    const int kd = kb + s2 * 16;
-                    uint32_t ah[4];
-                    ldsm4(ah, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kd + (id >> 1) * 8);
-#pragma unroll
-                    for (int nt = 0; nt < G; ++nt) mma16816h(c[nt], ah, b[nt][2 * s2], b[nt][2 * s2 + 1]);
-                }
-            }
-            const int row = rg * 16 + (lane >> 2);
-#pragma unroll
-            for (int nt = 0; nt < G; ++nt) {
-                const int col = (cp * G + nt) * 8 + (lane & 3) * 2;
-                sp[(kh * M + row) * 32 + col] = c[nt][0];
-                sp[(kh * M + row) * 32 + col + 1] = c[nt][1];
-                sp[(kh * M + row + 8) * 32 + col] = c[nt][2];
-                sp[(kh * M + row + 8) * 32 + col + 1] = c[nt][3];
-            }
-        }
-        __syncthreads();
-        // the running softmax: a lane a cell
-#pragma unroll
-        for (int hh = 0; hh < 2 * G; ++hh) {
-            const int h = w * 2 * G + hh;
-            const bool valid = lane < tn;
-            const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
-            float mx = sc;
-            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float nm = fmaxf(m[hh], mx);
-            const float alpha = expf(m[hh] - nm);
-            const float p = valid ? expf(sc - nm) : 0.f;
-            float sum = p;
-            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            l[hh] = l[hh] * alpha + sum;
-            m[hh] = nm;
-            ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
-            if (lane == 0) {
-                alpha_s[h] = alpha;
-                l_s[h] = l[hh];
-            }
-        }
-        __syncthreads();
-        // O = O * alpha + P V
-        {
-            const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
-#pragma unroll
-            for (int j = 0; j < 8 * G; ++j) {
-                acc[j][0] *= a0; acc[j][1] *= a0;
-                acc[j][2] *= a1; acc[j][3] *= a1;
-            }
-#pragma unroll
-            for (int s2 = 0; s2 < 2; ++s2) {
-                uint32_t ah[4];
-                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
-#pragma unroll
-                for (int jj = 0; jj < 4 * G; ++jj) {
-                    uint32_t b[4];
-                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 * G + jj * 16 + (id >> 1) * 8);
-                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
-                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
-                }
-            }
-        }
-    }
-    __syncthreads();
-    const int row = rg * 16 + (lane >> 2);
-    const float i0 = 1.f / l_s[row], i1 = 1.f / l_s[row + 8];
-#pragma unroll
-    for (int j = 0; j < 8 * G; ++j) {
-        const int d = dq * 64 * G + j * 8 + (lane & 3) * 2;
-        float* o0 = o_lat + ((size_t) t * a.heads + h0 + row) * a.rank + d;
-        float* o1 = o_lat + ((size_t) t * a.heads + h0 + row + 8) * a.rank + d;
-        o0[0] = acc[j][0] * i0; o0[1] = acc[j][1] * i0;
-        o1[0] = acc[j][2] * i1; o1[1] = acc[j][3] * i1;
-    }
-}
+// the cells as the shared tensor-core attention reads them (kernels/mla_mma.cuh: a block per row and 16 heads)
+template <typename C> struct MmaRow {
+    using Cache = C;
+    static __device__ __forceinline__ uint4 load8(const C* cache, size_t cell, int ch, int64_t) { return fetch8(cache, cell, ch); }
+    static __device__ __forceinline__ uint4 to_half8(uint4 v, int ch) { return half8(static_cast<const C*>(nullptr), v, ch); }
+};
+template <int G> constexpr size_t mma_smem() { return mla_mma::smem<G>(); }
 
 // 16-warp (512-thread) tensor-core attention for the FP8 cache, 32 heads a block (G = 2): a half-warp loads a cell's row
 // as 128-bit words and shares its scales by shuffle; QK and PV run on fp16 inputs with fp32 accumulation, as
@@ -806,12 +664,6 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
 }
 
 
-__global__ void head_major_ids_kernel(int32_t* ids, int32_t* bounds, int heads, int rows) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < heads * rows) ids[i] = (i % rows) * heads + i / rows;
-    if (i <= heads) bounds[i] = i * rows;
-}
-
 template <typename C>
 void prepare_impl(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                   int n_tok, int ring, float* qcur, C* cache, void* stream) {
@@ -874,16 +726,16 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
             }
             if (!have_dev || !raised[dev][g - 1].load(std::memory_order_acquire)) {
                 const cudaError_t se =
-                    g == 2 ? cudaFuncSetAttribute(attend_mma_kernel<C, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>())
-                           : cudaFuncSetAttribute(attend_mma_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
+                    g == 2 ? cudaFuncSetAttribute(mla_mma::attend_kernel<MmaRow<C>, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>())
+                           : cudaFuncSetAttribute(mla_mma::attend_kernel<MmaRow<C>, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
                 if (have_dev && se == cudaSuccess) raised[dev][g - 1].store(true, std::memory_order_release);
             }
             if (g == 2)
-                attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
-                                                                                             r.fill, sinks, a, ring, o_lat);
+                mla_mma::attend_kernel<MmaRow<C>, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(
+                    qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride, r.fill, sinks, a.heads, a.scale, ring, 0, o_lat);
             else
-                attend_mma_kernel<C, 1><<<dim3(a.heads / 16, n_tok), 256, mma_smem<1>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
-                                                                                             r.fill, sinks, a, ring, o_lat);
+                mla_mma::attend_kernel<MmaRow<C>, 1><<<dim3(a.heads / 16, n_tok), 256, mma_smem<1>(), st>>>(
+                    qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride, r.fill, sinks, a.heads, a.scale, ring, 0, o_lat);
             if (!stream) cudaStreamSynchronize(nullptr);
             return;
         }
@@ -927,13 +779,6 @@ void query_impl(const void* w_kb, const float* q, const float* kv_raw, const flo
 }
 
 }  // namespace
-
-void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream) {
-    if (heads <= 0 || rows < 0) return;
-    const int n = std::max(heads * rows, heads + 1);
-    head_major_ids_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(ids, bounds, heads, rows);
-    if (!stream) cudaStreamSynchronize(nullptr);
-}
 
 void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok_stride, int heads, int rows, int k, int n_tok,
                      float* y, void* stream) {

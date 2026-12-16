@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -78,7 +79,18 @@ inline size_t kda_front_floats(const Geometry& g) { return 4 * (size_t) g.value_
 struct MlaScratch {
     float *down = nullptr, *qa = nullptr, *qb = nullptr, *qcur = nullptr, *olat = nullptr, *gate = nullptr, *out = nullptr;
     float* work = nullptr;
+    // a prompt chunk's per-head products, the heads one launch's groups: their activations and row map (null: a window)
+    void* xq = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr;
 };
+/// A chunk's bytes for those of `rows` rows: the activations, and with the row map.
+inline size_t mla_heads_xq_bytes(const Geometry& g, size_t rows) {
+    const int64_t n = (int64_t) rows * g.n_head;
+    return std::max(prefill::mmq::q8_bytes(n, g.mla_nope), prefill::mmq::q8_bytes(n, g.mla_kv_rank));
+}
+inline size_t mla_heads_bytes(const Geometry& g, size_t rows) {
+    return mla_heads_xq_bytes(g, rows) + (rows * (size_t) g.n_head + (size_t) g.n_head + 1) * sizeof(int32_t) + 3 * 256;
+}
 /// Its floats for `rows` rows (work apart: kernels::mla::attend_scratch_floats).
 size_t mla_row_floats(const Geometry& g);
 
