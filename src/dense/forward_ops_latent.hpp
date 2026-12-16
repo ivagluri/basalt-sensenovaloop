@@ -59,17 +59,77 @@ static inline void win_mla(Model& m, const Layer& L, uint16_t* cells, int64_t cs
 }
 
 /// A KDA window's commit of its first n rows into the slot: the delta rule replayed in place from the fronts the window
-/// kept, the conv history the last 3 of [history | its q|k|v rows 0 .. n-1].
+/// kept, the conv history moved on its q|k|v rows 0 .. n-1 (the window's rows, or the session's segment of a batch
+/// window's, from st.rec_row).
 static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s) {
     const Geometry& g = m.g;
     const WindowScratch& b = m.ws;
     const int C = g.conv_channels(), HV = g.gdn_v_heads, S = g.gdn_state;
+    const size_t ff = kda_front_floats(g);
     for (int gi = 0; gi < m.n_gdn; ++gi) {
         float* state = st.gdn + (size_t) gi * st.gdn_floats;
-        const float* ext = b.rec_qkv + (size_t) gi * (m.rows + 3) * C;
-        kernels::kda_scan(state, b.rec_h + (size_t) gi * m.rows * kda_front_floats(g), nullptr, n, HV, S, S, s);
-        cudaMemcpyAsync(state + (size_t) HV * S * S, ext + (size_t) n * C, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        const float* rows = b.rec_qkv + ((size_t) gi * (m.rows + 3) + 3 + (size_t) st.rec_row) * C;
+        kernels::kda_scan(state, b.rec_h + ((size_t) gi * m.rows + (size_t) st.rec_row) * ff, nullptr, n, HV, S, S, s);
+        kernels::kda_hist_shift(state + (size_t) HV * S * S, rows, n, C, s);
     }
+}
+
+// ---- batch windows
+
+// A KDA layer's batch window: win_kda over several sessions' rows. The products take every row at once; the fronts and
+// the delta rule read each segment's history and state from the device table (b.btab->first), so the captured graph
+// serves any sessions. A one-row segment's state and history are written in place (SessionState::state_written); a
+// longer segment's stay as they were for its commit, which reads its rows from the shared scratch (rec_row): as for
+// GDN, it must come before the next window runs.
+static inline void batch_kda(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd, C = g.conv_channels(), VD = g.value_width(), HV = g.gdn_v_heads, SD = g.gdn_state;
+    float* x = b.rec_qkv + ((size_t) gi * (m.rows + 3) + 3) * C;   // the rows' raw q|k|v, where a lone window's are
+    float* fr = b.rec_h + (size_t) gi * m.rows * kda_front_floats(g);
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
+    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, x}, {&L.f, b.kf}, {&L.z, b.z}}, rows, s);
+    kernels::bf16_rows_dot(b.xn, L.w_ab, b.kb, rows, HV, H, s);
+    kernels::kda_front_segs(x, b.btab->first, S, (size_t) gi * gdn_floats + (size_t) HV * SD * SD, L.conv, b.kf, L.dt, L.ssm_a,
+                            b.kb, fr, rows, HV, SD, s);
+    kernels::kda_scan_segs(b.btab->first, S, (size_t) gi * gdn_floats, fr, b.y, HV, SD, SD, s);
+    kernels::kda_norm(b.y, b.z, L.gamma, b.y, rows * HV, SD, g.eps, s);
+    prod_add(m, L.out, wact(m, b.y, L.out.type, VD, rows, s), b.x, rows, s);
+}
+
+/// The cells a batch window's latent attention sizes its launches for: the segments' last rows' cells, up to a power of
+/// two (the graph's key holds it), or the context where that many cells' scratch would pass the context's.
+static inline int batch_mla_cells(const Model& m, const BatchSeg* segs, int S) {
+    int64_t last = 0;
+    for (int k = 0; k < S; ++k) last = std::max<int64_t>(last, segs[k].pos + segs[k].T);
+    int64_t cells = 4096;
+    while (cells < last) cells *= 2;
+    const int max_cells = (int) m.o.max_context, nh = m.g.n_head;
+    if (cells >= max_cells || kernels::mla::attend_scratch_floats(nh, (int) cells) > kernels::mla::attend_scratch_floats(nh, max_cells))
+        return max_cells;
+    return (int) cells;
+}
+
+// An MLA layer's batch window: win_mla over several sessions' rows, each row's cell and the cells it attends its own
+// session's (the segments' bounds, first cells and cache addresses from the device tables).
+static inline void batch_mla(Model& m, const Layer& L, int ai, int64_t cs, int S, int rows, int cells, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    MlaScratch& a = b.mla;
+    const int H = g.n_embd, qr = g.mla_q_rank, nh = g.n_head;
+    const float scale = 1.0f / std::sqrt((float) (g.mla_nope + g.mla_rope));
+    const kernels::mla::Segs sg{b.btab->ameta.row0, b.btab->ameta.pos0, b.attn_kv + ai,
+                                (int64_t) ((size_t) m.n_attn * sizeof(kernels::AttnSegKv)), S};
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.mla.qkv_a.type, H, rows, g.eps, s);
+    prod(m, L.mla.qkv_a, xq, a.down, rows, s);
+    kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, rows, nh, H, s);
+    kernels::mla::prep(a.down, qr + g.mla_row(), rows, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.pos0, g.mla_theta, a.qa,
+                       nullptr, s, cs, sg);
+    prod(m, L.mla.q_b, wact(m, a.qa, L.mla.q_b.type, qr, rows, s), a.qb, rows, s);
+    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, rows, nh, g.mla_nope, a.qcur, s);
+    kernels::mla::attend(a.qcur, nullptr, b.pos0, rows, nh, cells, scale, a.work, a.olat, s, cs, sg);
+    kernels::mla::heads_out(a.olat, L.mla.v_b.w, a.gate, rows, nh, g.mla_v, a.out, s);
+    prod_add(m, L.o, wact(m, a.out, L.o.type, (int64_t) nh * g.mla_v, rows, s), b.x, rows, s);
 }
 
 // ---- prompt chunks

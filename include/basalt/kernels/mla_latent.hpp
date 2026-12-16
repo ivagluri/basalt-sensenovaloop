@@ -30,12 +30,23 @@ constexpr int row_group(int max_cells) {
     return g > kWindowRows ? kWindowRows : g < 1 ? 1 : g;
 }
 
+/// A batch window's segments (device memory, read by the kernels): segment k is rows row0[k] .. row0[k + 1] - 1 of the
+/// call, its first row's cell first[k] of its own cache, whose address is the pointer `k * caches_stride` bytes into
+/// `caches`. n = 0: the call is one conversation's (row t is cell first[0] + t of `cache`).
+struct Segs {
+    const int32_t* row0 = nullptr;
+    const int32_t* first = nullptr;
+    const void* caches = nullptr;
+    int64_t caches_stride = 0;
+    int n = 0;
+};
+
 /// x: [T] rows of ld floats, q_a (q_rank values) then the latent's raw kLatent + kRope. q_out [T][q_rank]: q_a normed by
 /// q_norm. The latent normed by kv_norm and the rope dims turned at pos[3 t] go to cell `first[0] + t` of `cache` (FP16,
 /// kRow values a cell). eps: the norms' epsilon. cell_bytes: the bytes from a cell of `cache` to its next (a multiple of 16;
 /// 0: end to end, kRow * 2), as attend's.
 void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const float* kv_norm, float eps, const int32_t* pos,
-          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes = 0);
+          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes = 0, Segs segs = {});
 
 /// q: [T][heads][nope + kRope] (q_b's rows). qcur [T][heads][kRow]: k_b[h] . q_nope, then q_rope turned at pos[3 t].
 /// k_b null: the caller's own product left the first kLatent of each row (a prompt's chunk), the turned part alone here.
@@ -48,8 +59,11 @@ size_t attend_scratch_floats(int heads, int max_cells, int max_rows = kWindowRow
 /// max_cells: the session's cells (at most kMaxCells), which sizes the launch (chunks past a row's cell are empty and the
 /// merge stops at the row's own chunk: a row's bits and its cost do not depend on max_cells).
 /// heads: 8 or 16 (or a multiple of 16).
+/// segs (a batch window): each row over its own segment's cells, in chunks whatever T is (a row's bits are those of its
+/// conversation's own window); max_cells then need only cover the segments' rows, and `scratch` is
+/// attend_scratch_floats of it.
 void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int T, int heads, int max_cells, float scale,
-            float* scratch, float* o_lat, void* stream, int64_t cell_bytes = 0);
+            float* scratch, float* o_lat, void* stream, int64_t cell_bytes = 0, Segs segs = {});
 
 /// y [T][heads][v]: sigmoid(gate[t][h]) * (v_b[h] . o_lat[t][h]). v_b null: y holds the caller's products, gated in place.
 void heads_out(const float* o_lat, const void* v_b, const float* gate, int T, int heads, int v, float* y, void* stream);

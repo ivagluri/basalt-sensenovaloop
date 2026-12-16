@@ -16,6 +16,8 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/kernels/gdn_window.hpp"
+
 namespace basalt::kernels {
 
 /// One recurrent KDA step for `n_heads` heads at once, updating `state` in place.
@@ -40,5 +42,12 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
 /// written (a commit's replay of rows already read).
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
               cudaStream_t stream, float* first = nullptr, const float* src = nullptr);
+
+/// kda_scan over a batch window's segments in one launch, each segment's rows the same bits as its own kda_scan: segment
+/// k (segs[k], device memory) runs its n rows, rows row0 .. row0 + n - 1 of `fronts` and `out`, from its state at
+/// `gdn + state_off` floats. A one-row segment's state after the row is written back in place (the row is kept); a
+/// longer segment's state is left as it was (its commit replays the kept rows). False, with nothing launched, as kda_scan.
+bool kda_scan_segs(const SegRow* segs, int n_segs, size_t state_off, const float* fronts, float* out, int n_heads, int dk,
+                   int dv, cudaStream_t stream);
 
 }  // namespace basalt::kernels

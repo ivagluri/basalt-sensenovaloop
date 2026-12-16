@@ -11,8 +11,8 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     if (m.n_conv > 0)   // the short convolutions' histories after the kept rows
         kernels::short_conv_commit(st.conv, st.conv_pend, n, g.n_embd, g.conv_taps, m.n_conv, st.conv_floats,
                                    (size_t) kWindow * g.n_embd, s);
-    if (m.n_gdn > 0 && m.g.kda_layers() > 0) {   // KDA: the fronts replayed (no batch window writes a KDA state in place)
-        commit_kda(m, st, n, s);
+    if (m.n_gdn > 0 && m.g.kda_layers() > 0) {   // KDA: the fronts replayed (a one-row segment of a batch window wrote its
+        if (!conv_only) commit_kda(m, st, n, s);   // state and conv history in place: nothing left to commit)
         if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
         else cudaStreamSynchronize(s);
         return;

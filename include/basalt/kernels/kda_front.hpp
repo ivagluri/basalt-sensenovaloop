@@ -15,6 +15,8 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/kernels/gdn_window.hpp"
+
 namespace basalt::kernels {
 
 /// One token's front for `n_heads` heads of `hc` channels each (the model: 64 heads x 128).
@@ -48,5 +50,19 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
 ///                                                         dot(qn, kn) as kda_step folds it
 void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
                     const float* b_raw, float* fronts, int rows, int n_heads, int hc, cudaStream_t stream);
+
+
+/// kda_front_rows for a batch window's rows, each token's the same bits as in a call of its segment alone:
+///   x     [rows][3 * n_heads * hc] f32   the tokens' q|k|v rows, the segments' one after another
+///   segs  [n_segs], device memory        segment k's rows are row0 .. row0 + n - 1; the conv's 3 past positions before
+///                                        its first are at `gdn + hist_off` floats (its state's history, oldest first)
+/// A one-row segment's history is moved on its row in place (its state is written in place too: kda_scan_segs); a
+/// longer segment's is left for its commit (kda_hist_shift).
+void kda_front_segs(const float* x, const SegRow* segs, int n_segs, size_t hist_off, const float* conv, const float* a,
+                    const float* dt, const float* a_neg, const float* b_raw, float* fronts, int rows, int n_heads, int hc,
+                    cudaStream_t stream);
+
+/// A conv history `hist` [3][c] (oldest first) moved on `n` rows: the last 3 of [hist | rows [n][c]], in place.
+void kda_hist_shift(float* hist, const float* rows, int n, int c, cudaStream_t stream);
 
 }  // namespace basalt::kernels

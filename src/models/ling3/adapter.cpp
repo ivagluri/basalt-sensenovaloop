@@ -60,7 +60,7 @@ public:
     // the template's role markup (<role>HUMAN</role> ...) is text, not tokens: no turn token to name
     model::TokenNames token_names() const override { return {{"<|role_end|>", "<|endoftext|>"}, "", "", "", "", ""}; }
     program::grammar::ToolForm tool_form() const override { return tool_form_ling3(); }
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return 64; }   // segments of one batch window
     int quality_window() const override { return 0; }
     bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_resident == 0; }
     bool reads_beside(const program::CommonOptions&) const override { return true; }

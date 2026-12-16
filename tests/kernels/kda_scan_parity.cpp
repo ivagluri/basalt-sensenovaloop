@@ -1,7 +1,10 @@
 // tests/kernels/kda_scan_parity.cpp - kda_scan over a window of tokens against one kda_step a token, bit for bit, and its
 // window forms: started from `src` with the state left alone (state null) or written elsewhere (state != src), and the
 // state after the first token (`first`). Ling's geometry (16 heads of 128) and GLM's (64 of 128), 1 to 32 tokens.
+// A batch window's segments (kda_front_segs, kda_scan_segs) against each segment's own kda_front_rows and kda_scan, and
+// the conv history's move (kda_hist_shift).
 #include "basalt/kernels/kda.hpp"
+#include "basalt/kernels/kda_front.hpp"
 
 #include <cuda_runtime.h>
 
@@ -134,6 +137,80 @@ void run(int n_heads, int rows, uint64_t seed) {
     for (float* p : {d_fr, d_out, d_step, d_in, d_first, d_src, d_dst}) cudaFree(p);
 }
 
+// Three sessions' segments of 1, 3 and 2 rows in one call. A slot is two layers' [state | conv history]; the second
+// layer's is the one in use (state_off).
+void run_segs(int n_heads, uint64_t seed) {
+    constexpr int hc = 128, S = 3;
+    const int T[S] = {1, 3, 2}, row0[S] = {0, 1, 4}, rows = 6;
+    const size_t n = (size_t) n_heads * hc, C = 3 * n, front = 4 * n + 2 * (size_t) n_heads, st = n * hc, slot = st + 3 * C;
+    Rng r{seed};
+    const auto rnd = [&](size_t count, float scale) {
+        std::vector<float> v(count);
+        for (float& a : v) a = scale * r.next();
+        return v;
+    };
+    const std::vector<float> conv = rnd(3 * 4 * n, 0.5f), dt = rnd(n, 1.0f), a_neg = rnd((size_t) n_heads, 1.0f);
+    const std::vector<float> x = rnd((size_t) rows * C, 1.0f), a = rnd((size_t) rows * n, 1.0f), b_raw = rnd((size_t) rows * n_heads, 1.0f);
+    std::vector<std::vector<float>> slots;
+    for (int k = 0; k < S; ++k) slots.push_back(rnd(2 * slot, 0.1f));
+    float *d_conv = dev(conv), *d_dt = dev(dt), *d_an = dev(a_neg), *d_x = dev(x), *d_a = dev(a), *d_b = dev(b_raw);
+    float *d_fr = nullptr, *d_out = nullptr, *d_fr1 = nullptr, *d_out1 = nullptr, *d_ext = nullptr;
+    cudaMalloc(&d_fr, (size_t) rows * front * sizeof(float));
+    cudaMalloc(&d_out, (size_t) rows * n * sizeof(float));
+    cudaMalloc(&d_fr1, (size_t) rows * front * sizeof(float));
+    cudaMalloc(&d_out1, (size_t) rows * n * sizeof(float));
+    cudaMalloc(&d_ext, (size_t) (rows + 3) * C * sizeof(float));
+    std::vector<basalt::kernels::SegRow> tab(S);
+    std::vector<float*> d_slot(S);
+    bool fronts_ok = true, out_ok = true, state_ok = true, hist_ok = true;
+    for (int k = 0; k < S; ++k) {
+        d_slot[(size_t) k] = dev(slots[(size_t) k]);
+        tab[(size_t) k] = {d_slot[(size_t) k], row0[k], 0, T[k], T[k], k, 0, nullptr};
+    }
+    basalt::kernels::SegRow* d_tab = nullptr;
+    cudaMalloc(&d_tab, S * sizeof(basalt::kernels::SegRow));
+    cudaMemcpy(d_tab, tab.data(), S * sizeof(basalt::kernels::SegRow), cudaMemcpyHostToDevice);
+    basalt::kernels::kda_front_segs(d_x, d_tab, S, slot + st, d_conv, d_a, d_dt, d_an, d_b, d_fr, rows, n_heads, hc, 0);
+    check(basalt::kernels::kda_scan_segs(d_tab, S, slot, d_fr, d_out, n_heads, hc, hc, 0), "kda_scan_segs launches");
+    cudaDeviceSynchronize();
+    for (int k = 0; k < S; ++k) {   // the segment alone: its history then its rows, its fronts, its scan from its state
+        const std::vector<float>& s0 = slots[(size_t) k];
+        float* d_own = dev(s0);
+        cudaMemcpy(d_ext, d_own + slot + st, 3 * C * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(d_ext + 3 * C, d_x + (size_t) row0[k] * C, (size_t) T[k] * C * sizeof(float), cudaMemcpyDeviceToDevice);
+        basalt::kernels::kda_front_rows(d_ext, d_conv, d_a + (size_t) row0[k] * n, d_dt, d_an, d_b + (size_t) row0[k] * n_heads,
+                                        d_fr1, T[k], n_heads, hc, 0);
+        basalt::kernels::kda_scan(d_own + slot, d_fr1, d_out1, T[k], n_heads, hc, hc, 0);
+        basalt::kernels::kda_hist_shift(d_own + slot + st, d_ext + 3 * C, T[k], (int) C, 0);
+        cudaDeviceSynchronize();
+        fronts_ok = fronts_ok && same(host(d_fr + (size_t) row0[k] * front, (size_t) T[k] * front), host(d_fr1, (size_t) T[k] * front));
+        out_ok = out_ok && same(host(d_out + (size_t) row0[k] * n, (size_t) T[k] * n), host(d_out1, (size_t) T[k] * n));
+        // a one-row segment's slot is as after its row; a longer one's is untouched; the other layer's is untouched
+        const std::vector<float> got = host(d_slot[(size_t) k], 2 * slot), after = host(d_own, 2 * slot);
+        state_ok = state_ok && same(got, T[k] == 1 ? after : s0);
+        // the history's move: the last 3 of [history | rows]
+        std::vector<float> want(3 * C);
+        for (int j = 0; j < 3; ++j)
+            for (size_t i = 0; i < C; ++i)
+                want[(size_t) j * C + i] = j + T[k] < 3 ? s0[slot + st + (size_t) (j + T[k]) * C + i]
+                                                        : x[(size_t) (row0[k] + j + T[k] - 3) * C + i];
+        hist_ok = hist_ok && std::memcmp(&after[slot + st], want.data(), want.size() * sizeof(float)) == 0;
+        cudaFree(d_own);
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "%d heads, segments: each segment's fronts are its own call's", n_heads);
+    check(fronts_ok, what);
+    std::snprintf(what, sizeof what, "%d heads, segments: each segment's reads are its own scan's", n_heads);
+    check(out_ok, what);
+    std::snprintf(what, sizeof what, "%d heads, segments: a one-row segment's slot is written, a longer one's left", n_heads);
+    check(state_ok, what);
+    std::snprintf(what, sizeof what, "%d heads, segments: the history moves on to the last 3 rows", n_heads);
+    check(hist_ok, what);
+    for (float* p : {d_conv, d_dt, d_an, d_x, d_a, d_b, d_fr, d_out, d_fr1, d_out1, d_ext}) cudaFree(p);
+    for (float* p : d_slot) cudaFree(p);
+    cudaFree(d_tab);
+}
+
 }  // namespace
 
 int main() {
@@ -145,6 +222,7 @@ int main() {
     uint64_t seed = 1;
     for (int heads : {16, 64})
         for (int rows : {1, 2, 3, 8, 17, 32}) run(heads, rows, seed++);
+    for (int heads : {16, 64}) run_segs(heads, seed++);
     if (g_failures) {
         std::printf("KDA SCAN PARITY: %d FAILURES\n", g_failures);
         return 1;
