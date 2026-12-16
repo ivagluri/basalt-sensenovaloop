@@ -9,6 +9,7 @@
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/kda_front.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -74,6 +75,8 @@ Mixer Geometry::stored_kind(int p) const {
 int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Gdn); }
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
 int Geometry::short_conv_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::ShortConv); }
+int Geometry::kda_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Kda); }
+int Geometry::mla_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Mla); }
 bool Geometry::attn_windowed() const {
     return attn_layers() > 0 && (head_dim != 256 || std::any_of(windows.begin(), windows.end(), [](int w) { return w > 0; }));
 }
@@ -128,6 +131,25 @@ std::string Geometry::check() const {
         if (!kernels::gdn_prompt_supported(gdn_state, gdn_k_heads, gdn_v_heads, gdn_conv)) return "GDN geometry not supported";
         if (!kernels::dec_gdn_rec_supported(n_embd)) return "GDN window kernel not built for this width";
     }
+    if (moe_groups != 1 || moe_groups_used != 1) {
+        if (moe_experts <= 0 || !moe_sigmoid || moe_groups < 2 || moe_experts % moe_groups || moe_experts / moe_groups < 2 ||
+            moe_groups_used < 1 || moe_groups_used > moe_groups || moe_used > moe_experts / moe_groups * moe_groups_used)
+            return "group-limited routing: a sigmoid router, groups of at least two experts that hold the experts used";
+    }
+    if (kda_layers() > 0) {
+        if (gdn_layers() > 0) return "a model of GDN and KDA layers both";
+        if (gdn_state != 128 || gdn_k_heads != gdn_v_heads || gdn_v_heads <= 0 || gdn_conv != 4 ||
+            kda_lower_bound != kernels::kGateLowerBound)
+            return "KDA: heads of 128 (as many key as value heads), four conv taps and the decay bound the kernels are built for";
+        if (hc_streams || !physical.empty()) return "KDA layers run without loops or hyper-connections";
+    }
+    if (mla_layers() > 0) {
+        if (attn_layers() > 0) return "a model of attention and MLA layers both";
+        if (mla_kv_rank != 512 || mla_rope != 64 || mla_nope <= 0 || mla_nope % 32 || mla_v <= 0 || mla_v % 32 || n_head <= 0 ||
+            mla_q_rank < 0 || mla_q_rank % 32 || !(mla_theta > 0.0f))
+            return "MLA: a 512-wide latent and 64 rotated dims (the latent kernels'), head dims in 32s";
+        if (!windows.empty() || hc_streams || !physical.empty()) return "MLA layers run without sliding windows, loops or hyper-connections";
+    }
     return {};
 }
 
@@ -177,6 +199,12 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
         shapes.push_back({{H}, 1, AQ, wg::Epilogue::Store});
         shapes.push_back({{H}, 1, F, wg::Epilogue::Store});
     }
+    if (g.kda_layers() > 0) {   // q|k|v with the decay and gate projections; each alone; the output
+        shapes.push_back({{C, VD, VD}, 3, H, wg::Epilogue::Store});
+        shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
+        shapes.push_back({{VD}, 1, H, wg::Epilogue::Store});
+        shapes.push_back({{H}, 1, VD, wg::Epilogue::Add});
+    }
     if (g.gdn_layers() > 0) {
         shapes.push_back({{C, VD}, 2, H, wg::Epilogue::Store});
         shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
@@ -212,6 +240,9 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
+    if (g.kda_layers() > 0)   // KDA: per layer the conv's past rows and the window's q|k|v, and the fronts, until the commit
+        f += (size_t) g.kda_layers() * ((W + 3) * (size_t) g.conv_channels() + W * kda_front_floats(g)) +
+             W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + 4 * 64;
     f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd, rows);
@@ -240,9 +271,10 @@ size_t chunk_bytes(const Geometry& g, size_t T, int64_t max_context) {
                                               chunk_wattn_floats(g, max_context) * 4 + 256
                                         : 0;
     const size_t conv = g.short_conv_layers() ? T * 4 * H * 4 + 2 * 256 : 0;
+    const size_t kda = g.kda_layers() ? ((T + 3) * C + T * kda_front_floats(g) + 3 * T * VD + T * HV) * 4 + 6 * 256 : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     const size_t hc = g.hc_streams ? T * 2 * H * 2 + T * kernels::kHc2Coef * 4 + 2 * 256 : 0;   // the streams, coefficients
-    return keep + hc + std::max({gdn, attn, conv, ffn}) + T * 4 * 6 + 32 * 256;
+    return keep + hc + std::max({gdn, attn, conv, kda, ffn}) + T * 4 * 6 + 32 * 256;
 }
 
 }  // namespace
@@ -267,6 +299,7 @@ namespace {
 // a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), NVFP4 codes with their
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
+    if (g.mla_layers() > 0) return (uint64_t) g.mla_row() * 2;   // the FP16 latent row (make_model refuses a quantized one)
     const uint64_t hd = (uint64_t) g.head_dim;
     if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
     return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
@@ -291,7 +324,7 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident) {
     if (g.kinds[(size_t) il] == Mixer::ShortConv)   // its history, and a window's inputs until the commit
         return (uint64_t) g.n_embd * (g.conv_taps - 1) * 4 + 256 + (uint64_t) kWindow * g.n_embd * 4 + 256;
-    if (g.kinds[(size_t) il] == Mixer::Gdn) {
+    if (g.kinds[(size_t) il] == Mixer::Gdn || g.kinds[(size_t) il] == Mixer::Kda) {
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
@@ -488,6 +521,15 @@ bool Model::ensure_chunk(std::string& err) {
         b.beta = pre_arena.take<float>(T * HV);
         b.ab = pre_arena.take<float>(T * 2 * HV);
         b.work = pre_arena.take_bytes(kernels::gdn_work_bytes(T, HV));
+        pre_arena.rewind(phase);
+    }
+    if (gg.kda_layers()) {
+        b.kext = pre_arena.take<float>((T + 3) * C);
+        b.kfr = pre_arena.take<float>(T * kda_front_floats(gg));
+        b.kf = pre_arena.take<float>(T * VD);
+        b.kb = pre_arena.take<float>(T * HV);
+        b.z = pre_arena.take<float>(T * VD);
+        b.y = pre_arena.take<float>(T * VD);
         pre_arena.rewind(phase);
     }
     if (gg.attn_layers()) {
@@ -713,6 +755,20 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
+    if (g.mla_layers() > 0) {   // (temporary: step 4 of the Ling 3.0 port)
+        err = o.arch + ": MLA layers do not run yet";
+        return nullptr;
+    }
+    if (g.kda_layers() > 0 && o.sessions > 1) {   // (temporary: the batch windows' KDA segments are not built)
+        err = o.arch + ": KDA layers run one session for now";
+        return nullptr;
+    }
+    // MLA's latent cells are FP16 and all on the card, and the MTP drafter is an attention layer's
+    if (g.mla_layers() > 0 && (o.kv_quantized() || o.kv_resident > 0 || o.drafter == Drafter::Mtp)) {
+        err = o.arch + ": MLA layers keep FP16 latent cells, every one on the card (no --kv int8 / nvfp4 / k8v5, no --kv-resident), "
+                       "and draft without an MTP layer";
+        return nullptr;
+    }
     if (cudaEventCreateWithFlags(&m->ws_done, cudaEventDisableTiming) != cudaSuccess) {
         (void) cudaGetLastError();
         err = o.arch + ": creating the workspace sync event failed";
@@ -751,8 +807,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     for (int il = 0; il < g.n_layers; ++il) {
         const bool here = il >= m->lb && il < m->le;
         const Mixer k = g.kinds[(size_t) il];
-        m->gdn_index.push_back(here && k == Mixer::Gdn ? m->n_gdn++ : -1);
-        m->attn_index.push_back(here && k == Mixer::Attention ? m->n_attn++ : -1);
+        m->gdn_index.push_back(here && (k == Mixer::Gdn || k == Mixer::Kda) ? m->n_gdn++ : -1);
+        m->attn_index.push_back(here && (k == Mixer::Attention || k == Mixer::Mla) ? m->n_attn++ : -1);
         m->conv_index.push_back(here && k == Mixer::ShortConv ? m->n_conv++ : -1);
     }
     if (g.attn_windowed() && (o.kv_fp4 || o.kv_k8v5 || resident_cells(o.max_context, o.kv_resident) < o.max_context)) {
@@ -866,6 +922,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": creating the GDN gate stream failed";
             return nullptr;
         }
+    }
+    if (g.kda_layers() > 0) {
+        const size_t ng = (size_t) m->n_gdn, C = (size_t) g.conv_channels();
+        b.rec_qkv = a.take<float>(ng * (W + 3) * C);
+        b.rec_h = a.take<float>(ng * W * kda_front_floats(g));
+        b.kf = a.take<float>(W * (size_t) g.value_width());
+        b.kb = a.take<float>(W * (size_t) g.gdn_v_heads);
     }
     if (g.moe_experts > 0 &&
         (cudaStreamCreateWithPriority(&m->ffn_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||

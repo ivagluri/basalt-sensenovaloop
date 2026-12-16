@@ -70,6 +70,9 @@ struct BatchTable {
     kernels::AttnBatchMeta ameta;
 };
 
+/// A KDA row's front (kernels::kda_front_rows): q, k, v and the decay ([h_v S] each), then a beta and a dot(q, k) a head.
+inline size_t kda_front_floats(const Geometry& g) { return 4 * (size_t) g.value_width() + 2 * (size_t) g.gdn_v_heads; }
+
 /// The decode window's scratch (Model::rows rows).
 struct WindowScratch {
     uint16_t* x = nullptr;                       // the residual rows, BF16 (every add in fp32, rounded once)
@@ -95,6 +98,7 @@ struct WindowScratch {
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
+    float *kf = nullptr, *kb = nullptr;          // a KDA layer's decay projection rows [rows][h_v S] and raw betas [rows][h_v]
     // a window's GDN rows per layer until each session's commit ([layer][Model::rows][...]): a session's rows start at its
     // SessionState::rec_row (committed at ModelSession::decode_kept, before any other window runs)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
@@ -143,6 +147,9 @@ struct ChunkScratch {
     float* attn_split = nullptr;                  // gqa_prompt_attn's key-split scratch (kAttnSplits splits)
     float* wattn = nullptr;                       // windowed attention (Geometry::attn_windowed): its partial sums
     float *cv = nullptr, *cvo = nullptr;          // a short convolution's input rows [T][3 H], output [T][H]
+    // a KDA layer's: the conv's 3 past rows then the chunk's raw q|k|v [3 + T][C], the fronts [T][kda_front_floats], the
+    // decay projection rows [T][h_v S] and raw betas [T][h_v] (its gate and read rows in z and y)
+    float *kext = nullptr, *kfr = nullptr, *kf = nullptr, *kb = nullptr;
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float *hn = nullptr, *cat = nullptr;          // the drafter's history: main's normed rows, its input rows
     float* dacc = nullptr;                        // the block drafter's projected features of the chunk's rows

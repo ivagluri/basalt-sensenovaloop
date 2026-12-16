@@ -665,6 +665,36 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
             return false;
         L.conv = floats(gg, p + "shortconv.conv.weight", (int64_t) H * g.conv_taps, err);
         if (!L.conv) return false;
+    } else if (L.kind == dense::Mixer::Kda) {   // q | k | v in one product; the decay and gate projections; three convs in one
+        const int S = g.gdn_state;
+        if (!linear_rows(gg, {p + "attn_q", p + "attn_k", p + "attn_v"}, {VD, VD, VD}, H, L.qkv, err) ||
+            !linear(gg, p + "ssm_f", VD, H, L.f, err) || !linear(gg, p + "ssm_g", VD, H, L.z, err) ||
+            !linear(gg, p + "ssm_out", H, VD, L.out, err))
+            return false;
+        L.w_ab = bf16(gg, p + "ssm_beta.weight", (int64_t) HV * H, err);
+        L.dt = floats(gg, p + "ssm_dt.bias", VD, err);
+        L.ssm_a = floats(gg, p + "ssm_a", HV, err);
+        L.conv = floats_rows(gg, {p + "ssm_conv1d_q.weight", p + "ssm_conv1d_k.weight", p + "ssm_conv1d_v.weight"},
+                             (int64_t) g.gdn_conv * VD, err);
+        L.gamma = floats(gg, p + "ssm_norm.weight", S, err);
+        if (!L.w_ab || !L.dt || !L.ssm_a || !L.conv || !L.gamma) return false;
+    } else if (L.kind == dense::Mixer::Mla) {   // the query's and the latent's down projections in one product
+        dense::Layer::Mla& a = L.mla;
+        const int qr = g.mla_q_rank, R = g.mla_kv_rank, nh = g.n_head;
+        if (qr <= 0) {
+            err = "qwen35: an MLA layer without a low-rank query is not read yet";
+            return false;
+        }
+        if (!linear_rows(gg, {p + "attn_q_a", p + "attn_kv_a_mqa"}, {qr, g.mla_row()}, H, a.qkv_a, err) ||
+            !linear(gg, p + "attn_q_b", (int64_t) nh * (g.mla_nope + g.mla_rope), qr, a.q_b, err) ||
+            !linear(gg, p + "attn_k_b", (int64_t) nh * R, g.mla_nope, a.k_b, err) ||
+            !linear(gg, p + "attn_v_b", (int64_t) nh * g.mla_v, R, a.v_b, err) ||
+            !linear(gg, p + "attn_output", H, (int64_t) nh * g.mla_v, L.o, err))
+            return false;
+        a.q_a_norm = floats(gg, p + "attn_q_a_norm.weight", qr, err);
+        a.kv_a_norm = floats(gg, p + "attn_kv_a_norm.weight", R, err);
+        a.gate = bf16(gg, p + "attn_gate.weight", (int64_t) nh * H, err);
+        if (!a.q_a_norm || !a.kv_a_norm || !a.gate) return false;
     } else if (L.kind == dense::Mixer::Gdn) {
         if (!linear(gg, p + "attn_qkv", C, H, L.qkv, err) || !linear(gg, p + "attn_gate", VD, H, L.z, err) ||
             !linear(gg, p + "ssm_out", H, VD, L.out, err))
@@ -1056,6 +1086,52 @@ bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, i
         if (!l.scale) return false;
     }
     return true;
+}
+
+// one Linear over several Q8_0 matrices' rows, each read in the start's pass to its place after the one before (Q8_0 rows
+// are whole blocks, so the stacked rows are the matrix a product of all their outputs reads)
+bool Loaded::linear_rows(const GgufFile& gg, const std::vector<std::string>& bases, const std::vector<int64_t>& rows, int64_t cols,
+                         dense::Linear& l, std::string& err) {
+    std::vector<const TensorInfo*> ts;
+    uint64_t bytes = 0;
+    int64_t all = 0;
+    for (size_t i = 0; i < bases.size(); ++i) {
+        const TensorInfo* t = need(gg, bases[i] + ".weight", kTypeQ8_0, rows[i] * cols, err);
+        if (!t || (int64_t) t->shape[0] != cols) {
+            if (err.empty()) err = "qwen35: " + bases[i] + ".weight has the wrong shape";
+            return false;
+        }
+        ts.push_back(t);
+        bytes += tensor_payload_bytes(*t);
+        all += rows[i];
+    }
+    void* d = take(bytes, bases.front(), err);
+    if (!d) return false;
+    uint64_t at = 0;
+    for (const TensorInfo* t : ts) {
+        queue(gg, *t, (char*) d + at);
+        at += tensor_payload_bytes(*t);
+    }
+    dev_bytes_ += at;
+    l.type = kTypeQ8_0;
+    l.rows = all;
+    l.cols = cols;
+    l.w = d;
+    return true;
+}
+
+const float* Loaded::floats_rows(const GgufFile& gg, const std::vector<std::string>& names, int64_t elems, std::string& err) {
+    std::vector<const TensorInfo*> ts;
+    for (const std::string& n : names) {
+        const TensorInfo* t = need(gg, n, kTypeF32, elems, err);
+        if (!t) return nullptr;
+        ts.push_back(t);
+    }
+    void* d = take((uint64_t) names.size() * elems * 4, names.front(), err);
+    if (!d) return nullptr;
+    for (size_t i = 0; i < ts.size(); ++i) queue(gg, *ts[i], (char*) d + i * elems * 4);
+    dev_bytes_ += (uint64_t) names.size() * elems * 4;
+    return (const float*) d;
 }
 
 }  // namespace basalt::models::qwen35

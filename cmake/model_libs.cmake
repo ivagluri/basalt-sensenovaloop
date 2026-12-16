@@ -439,7 +439,7 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_SENSENOVA_LOOP OR BASALT_MODEL_NANBEIGE OR BASALT_MODEL_LFM3 OR BASALT_MODEL_MINICPM5_MOE)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_SENSENOVA_LOOP OR BASALT_MODEL_NANBEIGE OR BASALT_MODEL_LFM3 OR BASALT_MODEL_MINICPM5_MOE OR BASALT_MODEL_LING3)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
@@ -647,6 +647,13 @@ if(BASALT_MODEL_MINICPM5_MOE)
 add_library(model_minicpm5_moe STATIC src/models/minicpm5_moe/adapter.cpp)
 target_include_directories(model_minicpm5_moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_minicpm5_moe PUBLIC model_qwen35)
+endif()
+
+if(BASALT_MODEL_LING3)
+# inclusionAI's Ling 3.0 hybrid: its own adapter; the pack loaded by the dense stack's loader (qwen35's Loaded) with its geometry
+add_library(model_ling3 STATIC src/models/ling3/adapter.cpp)
+target_include_directories(model_ling3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_ling3 PUBLIC model_qwen35)
 endif()
 
 if(BASALT_MODEL_SENSENOVA_LOOP)

@@ -66,7 +66,9 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             break;
         }
         if (unread) {   // the cells alone (an attention layer; a GDN layer's state needs its whole mixer)
-            if (L.kind == Mixer::Gdn) {
+            if (L.kind == Mixer::Kda) {
+                chunk_kda(m, st, L, m.gdn_index[(size_t) il], T, s);
+            } else if (L.kind == Mixer::Gdn) {
                 chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else {
                 const int ai = m.attn_index[(size_t) il];
@@ -75,7 +77,9 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             break;
         }
         run_layer(m, L, residual(m.cs), m.cs.xs, m.cs.hcoef, T, s, [&] {
-            if (L.kind == Mixer::Gdn) {
+            if (L.kind == Mixer::Kda) {
+                chunk_kda(m, st, L, m.gdn_index[(size_t) il], T, s);
+            } else if (L.kind == Mixer::Gdn) {
                 chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else if (L.kind == Mixer::ShortConv) {
                 chunk_conv(m, st, L, m.conv_index[(size_t) il], T, s);

@@ -24,6 +24,7 @@ const ModelShape kShapes[] = {
     {"LFM3-VL-2B", "lfm3", "lfm3", 24, 2048, 0, "", nullptr},
     {"Nanbeige4-3B", "nanbeige", "nanbeige", 22, 3072, 0, "", nullptr},
     {"MiniCPM5-15B-A2.5B", "minicpm5_moe", "minicpm5_moe", 28, 2048, 160, "", nullptr},
+    {"Ling-3.0-tiny", "ling3", "ling3", 24, 1536, 128, "", nullptr},
     {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, "", nullptr},
     {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, 0, "", nullptr},
     {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, 0, "", nullptr},
