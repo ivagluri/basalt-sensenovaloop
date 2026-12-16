@@ -733,8 +733,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
-    if (g.mla_layers() > 0 && o.max_context > kernels::mla::kMaxCells) {   // (the merge's split past it is to come)
-        err = o.arch + ": MLA layers attend " + std::to_string(kernels::mla::kMaxCells) + " cells at most for now: --max-context " +
+    if (g.mla_layers() > 0 && o.max_context > kernels::mla::kMaxCells) {   // (the merge's shared memory holds that many cells' chunks)
+        err = o.arch + ": MLA layers attend " + std::to_string(kernels::mla::kMaxCells) + " cells at most: --max-context " +
               std::to_string(kernels::mla::kMaxCells) + " or less";
         return nullptr;
     }

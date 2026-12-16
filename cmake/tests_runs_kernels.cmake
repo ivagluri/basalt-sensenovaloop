@@ -134,7 +134,7 @@ set_tests_properties(kda_scan_parity PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(mla_latent_parity tests/kernels/mla_latent_parity.cpp)
 target_link_libraries(mla_latent_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mla_latent_parity COMMAND mla_latent_parity)
-set_tests_properties(mla_latent_parity PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(mla_latent_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(gdn_heads_parity tests/kernels/gdn_heads_parity.cpp)
 target_link_libraries(gdn_heads_parity PRIVATE kernels ${_gpu_runtime_target})
