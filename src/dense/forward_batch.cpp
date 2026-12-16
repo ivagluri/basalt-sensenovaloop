@@ -1,5 +1,6 @@
 // src/dense/forward_batch.cpp - a batch window of the dense stack: several sessions' rows through the layers in one
 // forward, staged and launched as a graph.
+#include "forward_ops_latent.hpp"
 #include "forward_ops_windowed.hpp"
 
 namespace basalt::dense {
@@ -62,12 +63,14 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
     const int ntl = m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1;
     const uint64_t attn_key =
         m.n_attn > 0 ? (((uint64_t) batch_total_tiles(m.g, segs, S, ntl) << 1) | (ntl == 2 ? 1u : 0u)) : 0u;
-    return {
+    model::GraphLru<core::CapturedGraph>::Key key = {
         m.n_gdn > 0 ? (uint64_t) S : 0u,
         m.n_gdn > 0 ? (uint64_t) batch_max_n_bucket(max_n) : 0u,
         attn_key,
         need_xn,
     };
+    if (m.g.mla_layers() > 0) key.push_back((uint64_t) batch_mla_cells(m, segs, S));   // (the latent attention's launches)
+    return key;
 }
 
 // The batch window's work on the device, all of it from device inputs (tokens, positions, segment table and per-layer KV
@@ -86,6 +89,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     const int ntl = m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1;
     const int total_tiles = m.n_attn > 0 ? batch_total_tiles(g, segs, S, ntl) : 0;
     const size_t gdn_floats = segs[0].st->gdn_floats;
+    const int mla_cells = g.mla_layers() > 0 ? batch_mla_cells(m, segs, S) : 0;
     const Weights& w = m.wd;
     {
         kernels::PdlScope pdl(true);
@@ -94,7 +98,11 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) g.layer_of(il)];
             run_layer(m, L, b.x, b.xs, b.hcoef, rows, s, [&] {
-                if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
+                if (L.kind == Mixer::Kda) batch_kda(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, s);
+                else if (L.kind == Mixer::Mla)
+                    batch_mla(m, L, m.attn_index[(size_t) il], segs[0].st->kq[(size_t) m.attn_index[(size_t) il]].cs, S, rows,
+                              mla_cells, s);
+                else if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
                 else if (L.kind == Mixer::ShortConv) batch_conv(m, L, m.conv_index[(size_t) il], segs, S, rows, s);
                 else if (g.attn_windowed()) batch_attn_windowed(m, L, il, m.attn_index[(size_t) il], segs, S, rows, s);
                 else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);

@@ -2,7 +2,8 @@
 // reference in double: prep (the q_a rows, the cells), query, attend and heads_out, for rows appended at cells that cross
 // the 64-cell chunks and the row groups, past 8,192 cells (fewer rows a launch, fewer heads a merge block) up to the
 // last cell of 131,072; the same bits when the cells sit `cell_bytes` apart in a pooled range (other caches' bytes
-// between them left alone), and whatever the cells the launch is sized for.
+// between them left alone), and whatever the cells the launch is sized for. A batch window's rows (several conversations'
+// segments in one call, each on its own cache) give each conversation's own bits.
 #include "basalt/kernels/mla_latent.hpp"
 
 #include <cuda_fp16.h>
@@ -260,6 +261,87 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
     return olat[0];
 }
 
+// A batch window: three conversations' rows in one call (mla::Segs), each on its own cache, against each conversation's
+// rows alone: the cells prep writes and attend's rows, bit for bit, with the launch sized for other cells than alone.
+void run_segs(int heads, uint64_t seed) {
+    constexpr int qr = 256, S = 3;
+    constexpr float eps = 1e-6f, theta = 6e6f, scale = 0.0722f;
+    const int ld = qr + kRow, P[S] = {70, 0, 4100}, T[S] = {3, 1, 2}, rows = 6;
+    Rng r{seed};
+    std::vector<float> q_norm(qr), kv_norm(kLatent);
+    for (float& a : q_norm) a = 1.0f + 0.3f * r.next();
+    for (float& a : kv_norm) a = 1.0f + 0.3f * r.next();
+    float* d_qn = dev(q_norm);
+    float* d_kvn = dev(kv_norm);
+    float *d_qa = nullptr, *d_olat = nullptr, *d_work = nullptr;
+    cudaMalloc(&d_qa, (size_t) 4200 * qr * sizeof(float));
+    cudaMalloc(&d_olat, (size_t) rows * heads * kLatent * sizeof(float));
+    cudaMalloc(&d_work, mla::attend_scratch_floats(heads, 8192) * sizeof(float));
+    std::vector<float> x_all, q_all;
+    std::vector<int32_t> pos_all;
+    std::vector<uint16_t*> alone(S), company(S);
+    std::vector<std::vector<float>> o_alone(S);
+    for (int k = 0; k < S; ++k) {
+        const int n = P[k] + T[k];
+        std::vector<float> x((size_t) n * ld), q((size_t) T[k] * heads * kRow);
+        for (float& a : x) a = r.next();
+        for (float& a : q) a = r.next();
+        std::vector<int32_t> pos((size_t) n * 3, 0);
+        for (int c = 0; c < n; ++c) pos[(size_t) c * 3] = c;
+        const std::vector<int32_t> first0 = {0, 0}, firstP = {P[k], 0};
+        float* d_x = dev(x);
+        float* d_q = dev(q);
+        int32_t* d_pos = dev(pos);
+        int32_t* d_f0 = dev(first0);
+        int32_t* d_fp = dev(firstP);
+        for (uint16_t** c : {&alone[(size_t) k], &company[(size_t) k]}) {   // the cells before the window, in both caches
+            cudaMalloc(c, (size_t) n * kRow * 2);
+            cudaMemset(*c, 0, (size_t) n * kRow * 2);
+            mla::prep(d_x, ld, P[k], qr, d_qn, d_kvn, eps, d_pos, d_f0, theta, d_qa, *c, 0);
+        }
+        mla::prep(d_x + (size_t) P[k] * ld, ld, T[k], qr, d_qn, d_kvn, eps, d_pos + (size_t) P[k] * 3, d_fp, theta, d_qa,
+                  alone[(size_t) k], 0);
+        mla::attend(d_q, alone[(size_t) k], d_fp, T[k], heads, 4096 * (k == 2 ? 2 : 1), scale, d_work, d_olat, 0);
+        cudaDeviceSynchronize();
+        o_alone[(size_t) k] = host(d_olat, (size_t) T[k] * heads * kLatent);
+        x_all.insert(x_all.end(), x.begin() + (size_t) P[k] * ld, x.end());
+        q_all.insert(q_all.end(), q.begin(), q.end());
+        pos_all.insert(pos_all.end(), pos.begin() + (size_t) P[k] * 3, pos.end());
+        for (void* p : {(void*) d_x, (void*) d_q, (void*) d_pos, (void*) d_f0, (void*) d_fp}) cudaFree(p);
+    }
+    // the segments' table: bounds, first cells, and the caches' addresses 16 bytes apart
+    const std::vector<int32_t> row0 = {0, T[0], T[0] + T[1], rows}, first = {P[0], P[1], P[2]};
+    std::vector<uint64_t> table((size_t) S * 2, 0);
+    for (int k = 0; k < S; ++k) table[(size_t) k * 2] = (uint64_t) (uintptr_t) company[(size_t) k];
+    int32_t* d_row0 = dev(row0);
+    int32_t* d_first = dev(first);
+    uint64_t* d_table = dev(table);
+    float* d_x = dev(x_all);
+    float* d_q = dev(q_all);
+    int32_t* d_pos = dev(pos_all);
+    const mla::Segs sg{d_row0, d_first, d_table, 16, S};
+    mla::prep(d_x, ld, rows, qr, d_qn, d_kvn, eps, d_pos, nullptr, theta, d_qa, nullptr, 0, 0, sg);
+    mla::attend(d_q, nullptr, nullptr, rows, heads, 8192, scale, d_work, d_olat, 0, 0, sg);
+    cudaDeviceSynchronize();
+    const std::vector<float> o = host(d_olat, (size_t) rows * heads * kLatent);
+    bool cells = true, out = true;
+    for (int k = 0; k < S; ++k) {
+        const size_t n = (size_t) (P[k] + T[k]) * kRow;
+        cells = cells && same(host(company[(size_t) k], n), host(alone[(size_t) k], n));
+        const size_t at = (size_t) row0[(size_t) k] * heads * kLatent;
+        out = out && std::memcmp(&o[at], o_alone[(size_t) k].data(), o_alone[(size_t) k].size() * sizeof(float)) == 0;
+    }
+    check(cells, heads == 16 ? "16 heads: a batch window's cells are each conversation's own" : "8 heads: a batch window's cells are each conversation's own");
+    check(out, heads == 16 ? "16 heads: a batch window's attention rows are each conversation's own" : "8 heads: a batch window's attention rows are each conversation's own");
+    for (int k = 0; k < S; ++k) {
+        cudaFree(alone[(size_t) k]);
+        cudaFree(company[(size_t) k]);
+    }
+    for (void* p : {(void*) d_qn, (void*) d_kvn, (void*) d_qa, (void*) d_olat, (void*) d_work, (void*) d_row0, (void*) d_first,
+                    (void*) d_table, (void*) d_x, (void*) d_q, (void*) d_pos})
+        cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -286,6 +368,7 @@ int main() {
         check(same(a, b) && same(a, c), heads == 16 ? "16 heads: attend's bits do not depend on max_cells"
                                                     : "8 heads: attend's bits do not depend on max_cells");
     }
+    for (int heads : {16, 8}) run_segs(heads, seed++);
     if (g_failures) {
         std::printf("MLA LATENT PARITY: %d FAILURES\n", g_failures);
         return 1;

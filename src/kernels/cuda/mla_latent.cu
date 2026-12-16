@@ -40,12 +40,25 @@ __device__ __forceinline__ void turn(float a, float b, int i, float pos, float t
     ob = b * c + a * s;
 }
 
+// row t's cache and its own cell there
+struct RowCells {
+    uint8_t* cache;
+    int last;
+};
+__device__ __forceinline__ RowCells row_cells(const Segs& sg, int t, const int32_t* first, const uint8_t* cache) {
+    if (sg.n <= 0) return {const_cast<uint8_t*>(cache), first[0] + t};
+    int k = 0;
+    while (k + 1 < sg.n && t >= sg.row0[k + 1]) ++k;
+    uint8_t* c = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(sg.caches) + (size_t) k * sg.caches_stride);
+    return {c, sg.first[k] + t - sg.row0[k]};
+}
+
 __global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict__ x, int ld, int q_rank,
                                                         const float* __restrict__ q_norm, const float* __restrict__ kv_norm,
                                                         float eps, const int32_t* __restrict__ pos,
                                                         const int32_t* __restrict__ first, float theta,
                                                         float* __restrict__ q_out, uint8_t* __restrict__ cache,
-                                                        int64_t cell_bytes) {
+                                                        int64_t cell_bytes, Segs segs) {
     __shared__ float red[kThreads / 32];
     const int t = blockIdx.x, tid = threadIdx.x;
     const float* r = x + (size_t) t * ld;
@@ -57,7 +70,8 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict_
     float sl = 0.f;
     for (int i = tid; i < kLatent; i += kThreads) sl = fmaf(lat[i], lat[i], sl);
     const float ls = rsqrtf(block_sum(sl, red) / (float) kLatent + eps);
-    __half* cell = reinterpret_cast<__half*>(cache + (size_t) (first[0] + t) * cell_bytes);
+    const RowCells rc = row_cells(segs, t, first, cache);
+    __half* cell = reinterpret_cast<__half*>(rc.cache + (size_t) rc.last * cell_bytes);
     for (int i = tid; i < kLatent; i += kThreads) cell[i] = __float2half_rn(lat[i] * ls * kv_norm[i]);
     if (tid < kRope / 2) {
         float a, b;
@@ -134,13 +148,14 @@ template <int HB>
 __global__ void __launch_bounds__(mqa::kThreads) chunk_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
                                                              const int32_t* __restrict__ first, int t0, int heads, int n_ch,
                                                              float scale, float* __restrict__ op, float* __restrict__ ml,
-                                                             int cell_units) {
+                                                             int cell_units, Segs segs) {
     __shared__ __align__(16) float4 qs[HB * kRow / 4];
     __shared__ float sc[HB][mqa::kChunk];
     __shared__ int rowid[mqa::kChunk];
     const int c = blockIdx.x, h0 = blockIdx.y * HB, ty = blockIdx.z, tid = threadIdx.x;
     const int t = t0 + ty;
-    const int last = first[0] + t;   // the row's own cell
+    const RowCells rc = row_cells(segs, t, first, cache);
+    const int last = rc.last;   // the row's own cell
     const size_t head0 = (size_t) ty * heads + h0;
     float* mlp0 = ml + (head0 * n_ch + c) * 2;
     float* o0 = op + (head0 * n_ch + c) * kLatent;
@@ -158,20 +173,20 @@ __global__ void __launch_bounds__(mqa::kThreads) chunk_kernel(const float* __res
         rowid[tid] = cell <= last ? cell * cell_units : -1;
     }
     __syncthreads();
-    mqa::chunk<RowF16, RowF16, HB, kRope>(false, cache, scale, qs, sc, rowid, mlp0, (size_t) n_ch * 2, o0, (size_t) n_ch * kLatent);
+    mqa::chunk<RowF16, RowF16, HB, kRope>(false, rc.cache, scale, qs, sc, rowid, mlp0, (size_t) n_ch * 2, o0, (size_t) n_ch * kLatent);
 }
 
 template <int HB>
 __global__ void __launch_bounds__(kLatent / 2) merge_kernel(const float* __restrict__ op, const float* __restrict__ ml,
                                                             const int32_t* __restrict__ first, int t0, int heads, int n_ch,
-                                                            float* __restrict__ o_lat) {
+                                                            float* __restrict__ o_lat, Segs segs) {
     extern __shared__ float scratch[];
     __shared__ float sinks[HB];
     const int h0 = blockIdx.x * HB, ty = blockIdx.y, tid = threadIdx.x;
     if (tid < HB) sinks[tid] = -INFINITY;   // no sink: it adds nothing to the denominator
     __syncthreads();
     const size_t head0 = (size_t) ty * heads + h0;
-    const int live = min(n_ch, (first[0] + t0 + ty) / mqa::kChunk + 1);   // the chunks up to the row's own: the rest are empty
+    const int live = min(n_ch, row_cells(segs, t0 + ty, first, nullptr).last / mqa::kChunk + 1);   // the chunks up to the row's own: the rest are empty
     float2 out[HB];
     mqa::merge<HB, false>(op + head0 * n_ch * kLatent, (size_t) n_ch * kLatent, ml + head0 * n_ch * 2, (size_t) n_ch * 2, live,
                           sinks, scratch, out);
@@ -201,10 +216,11 @@ __global__ void __launch_bounds__(128) heads_out_kernel(const float* __restrict_
 }  // namespace
 
 void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const float* kv_norm, float eps, const int32_t* pos,
-          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes) {
+          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes, Segs segs) {
     if (T <= 0) return;
     prep_kernel<<<T, kThreads, 0, (cudaStream_t) stream>>>(x, ld, q_rank, q_norm, kv_norm, eps, pos, first, theta, q_out,
-                                                           reinterpret_cast<uint8_t*>(cache), cell_bytes > 0 ? cell_bytes : kRow * 2);
+                                                           reinterpret_cast<uint8_t*>(cache), cell_bytes > 0 ? cell_bytes : kRow * 2,
+                                                           segs);
 }
 
 void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream) {
@@ -238,22 +254,23 @@ __global__ void spans_kernel(const int32_t* __restrict__ first, int T, int heads
 template <int HB> bool merge_fits(int n_ch) { return (size_t) mqa::merge_scratch_floats(HB, n_ch) * sizeof(float) <= kPlainSmem; }
 
 template <int HB> void merge_launch(const float* op, const float* ml, const int32_t* first, int t0, int n, int heads, int n_ch,
-                                    float* o_lat, cudaStream_t s) {
+                                    float* o_lat, cudaStream_t s, const Segs& segs) {
     const size_t smem = (size_t) mqa::merge_scratch_floats(HB, n_ch) * sizeof(float);
-    merge_kernel<HB><<<dim3((unsigned) (heads / HB), (unsigned) n), kLatent / 2, smem, s>>>(op, ml, first, t0, heads, n_ch, o_lat);
+    merge_kernel<HB><<<dim3((unsigned) (heads / HB), (unsigned) n), kLatent / 2, smem, s>>>(op, ml, first, t0, heads, n_ch, o_lat,
+                                                                                            segs);
 }
 
 }  // namespace
 
 void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int T, int heads, int max_cells, float scale,
-            float* scratch, float* o_lat, void* stream, int64_t cell_bytes) {
+            float* scratch, float* o_lat, void* stream, int64_t cell_bytes, Segs segs) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int units = (int) ((cell_bytes > 0 ? cell_bytes : kRow * 2) / kCellUnit);
     const int n_ch = (max_cells + mqa::kChunk - 1) / mqa::kChunk, rows = row_group(max_cells);
     float* op = scratch;
     float* ml = scratch + (size_t) rows * heads * n_ch * kLatent;
     const int hb = heads % 16 == 0 ? 16 : 8;
-    if (T > kWindowRows && hb == 16) {   // a prompt's chunk, on the tensor cores where the card gives the kernel its shared memory
+    if (T > kWindowRows && hb == 16 && segs.n == 0) {   // a prompt's chunk, on the tensor cores where the card gives the kernel its shared memory
         static mma_f16::MmaSmemCache ready;
         if (mma_f16::mma_smem_ready(ready, mla_mma::attend_kernel<mla_mma::F16Cells, 1>, mla_mma::smem<1>())) {
             int32_t* firsts = reinterpret_cast<int32_t*>(scratch + (size_t) rows * heads * n_ch * (kLatent + 2));
@@ -271,14 +288,14 @@ void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int 
         // qcur and o_lat are the whole window's: the group's rows are read and written at t0 .. t0 + n - 1
         if (hb == 16)
             chunk_kernel<16><<<dim3((unsigned) n_ch, (unsigned) (heads / 16), (unsigned) n), mqa::kThreads, 0, s>>>(
-                qcur, (const uint8_t*) cache, first, t0, heads, n_ch, scale, op, ml, units);
+                qcur, (const uint8_t*) cache, first, t0, heads, n_ch, scale, op, ml, units, segs);
         else
             chunk_kernel<8><<<dim3((unsigned) n_ch, (unsigned) (heads / 8), (unsigned) n), mqa::kThreads, 0, s>>>(
-                qcur, (const uint8_t*) cache, first, t0, heads, n_ch, scale, op, ml, units);
-        if (hb == 16 && merge_fits<16>(n_ch)) merge_launch<16>(op, ml, first, t0, n, heads, n_ch, o_lat, s);
-        else if (merge_fits<8>(n_ch)) merge_launch<8>(op, ml, first, t0, n, heads, n_ch, o_lat, s);
-        else if (merge_fits<4>(n_ch)) merge_launch<4>(op, ml, first, t0, n, heads, n_ch, o_lat, s);
-        else merge_launch<2>(op, ml, first, t0, n, heads, n_ch, o_lat, s);   // (kMaxCells' chunks fit)
+                qcur, (const uint8_t*) cache, first, t0, heads, n_ch, scale, op, ml, units, segs);
+        if (hb == 16 && merge_fits<16>(n_ch)) merge_launch<16>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
+        else if (merge_fits<8>(n_ch)) merge_launch<8>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
+        else if (merge_fits<4>(n_ch)) merge_launch<4>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
+        else merge_launch<2>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);   // (kMaxCells' chunks fit)
     }
 }
 

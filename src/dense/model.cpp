@@ -819,10 +819,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
               std::to_string(kernels::mla::kMaxCells) + " or less";
         return nullptr;
     }
-    if (g.kda_layers() > 0 && o.sessions > 1) {   // (temporary: the batch windows' KDA segments are not built)
-        err = o.arch + ": KDA layers run one session for now";
-        return nullptr;
-    }
     // MLA's latent cells are FP16 and all on the card, and the MTP drafter is an attention layer's
     if (g.mla_layers() > 0 && (o.kv_quantized() || o.kv_resident > 0 || o.drafter == Drafter::Mtp)) {
         err = o.arch + ": MLA layers keep FP16 latent cells, every one on the card (no --kv int8 / nvfp4 / k8v5, no --kv-resident), "
