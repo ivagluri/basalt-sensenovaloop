@@ -281,6 +281,62 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     }
 }
 
+// One token, one thread per expert, its experts in groups: router_select_token's scores, each group's score the sum of its
+// two largest biased scores, the groups_used best groups' experts ranked (the others out), the top k of them chosen and
+// their unbiased scores normalised as router_select_token does.
+__global__ void router_select_group_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
+                                           int k, float scale, int gate, int groups, int groups_used, int32_t* __restrict__ ids,
+                                           float* __restrict__ weights) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float lb[kMaxExpert];
+    __shared__ float gs[32];
+    __shared__ int keep[32];
+    __shared__ float sel[16];
+    const int t = blockIdx.x, e = threadIdx.x, per = n_expert / groups;
+    const float* lg = logits + (size_t) t * n_expert;
+    float s = score(lg[e], gate);
+    float b = bias ? s + bias[e] : s;
+    if (isnan(b)) { b = -INFINITY; s = 0.f; }
+    lb[e] = b;
+    __syncthreads();
+    if (e < groups) {   // the group's two largest biased scores
+        float m1 = -INFINITY, m2 = -INFINITY;
+        for (int j = e * per; j < (e + 1) * per; ++j) {
+            const float v = lb[j];
+            if (v > m1) { m2 = m1; m1 = v; }
+            else if (v > m2) m2 = v;
+        }
+        gs[e] = m1 + m2;
+    }
+    __syncthreads();
+    if (e < groups) {
+        int r = 0;
+        for (int j = 0; j < groups; ++j) r += (gs[j] > gs[e]) | ((gs[j] == gs[e]) & (j < e));
+        keep[e] = r < groups_used;
+    }
+    __syncthreads();
+    const float bm = keep[e / per] ? b : -INFINITY;
+    __syncthreads();
+    lb[e] = bm;
+    __syncthreads();
+    if (keep[e / per]) {
+        int rank = 0;
+        for (int j = 0; j < n_expert; ++j) rank += (lb[j] > bm) | ((lb[j] == bm) & (j < e));
+        if (rank < k) {
+            sel[rank] = s;
+            ids[(size_t) t * k + rank] = e;
+        }
+    }
+    __syncthreads();
+    if (e == 0) {
+        float sum = 0.f;
+        for (int r = 0; r < k; ++r) sum += sel[r];
+        const float denom = sum + 1e-20f;
+        for (int r = 0; r < k; ++r) weights[(size_t) t * k + r] = sel[r] / denom * scale;
+    }
+}
+
 template <bool kPrior>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -518,6 +574,15 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
+    if (a.groups != 1 || a.groups_used != 1) {
+        if (a.groups < 2 || a.groups > 32 || a.n_expert % a.groups || a.n_expert / a.groups < 2 || a.groups_used < 1 ||
+            a.groups_used > a.groups || a.k > a.n_expert / a.groups * a.groups_used || a.gate == RouterGate::Softmax || a.prior > 0.0f)
+            throw std::invalid_argument("router_select: unsupported expert groups");
+        launch_pdl(router_select_group_kernel, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
+                   (int) a.gate, a.groups, a.groups_used, ids, weights);
+        if (!stream) cudaStreamSynchronize(nullptr);
+        return;
+    }
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);

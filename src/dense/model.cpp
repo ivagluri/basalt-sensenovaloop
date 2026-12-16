@@ -8,6 +8,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kda_front.hpp"
+#include "basalt/kernels/mla_latent.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -73,6 +74,26 @@ Mixer Geometry::stored_kind(int p) const {
 int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Gdn); }
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
 int Geometry::short_conv_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::ShortConv); }
+size_t mla_row_floats(const Geometry& g) {
+    if (g.mla_layers() == 0) return 0;
+    const size_t qr = (size_t) g.mla_q_rank, nh = (size_t) g.n_head;
+    return qr + (size_t) g.mla_row() + qr + nh * (size_t) (g.mla_nope + g.mla_rope) + nh * kernels::mla::kRow +
+           nh * kernels::mla::kLatent + nh + nh * (size_t) g.mla_v;
+}
+
+// an MLA layer's rows carved from an arena: `rows` of each, and attend's partial sums for `max_cells` cells
+static void take_mla(const Geometry& g, Arena& a, size_t rows, int64_t max_cells, MlaScratch& m) {
+    const size_t qr = (size_t) g.mla_q_rank, nh = (size_t) g.n_head;
+    m.down = a.take<float>(rows * (qr + (size_t) g.mla_row()));
+    m.qa = a.take<float>(rows * qr);
+    m.qb = a.take<float>(rows * nh * (size_t) (g.mla_nope + g.mla_rope));
+    m.qcur = a.take<float>(rows * nh * kernels::mla::kRow);
+    m.olat = a.take<float>(rows * nh * kernels::mla::kLatent);
+    m.gate = a.take<float>(rows * nh);
+    m.out = a.take<float>(rows * nh * (size_t) g.mla_v);
+    m.work = a.take<float>(kernels::mla::attend_scratch_floats(g.n_head, (int) max_cells));
+}
+
 int Geometry::kda_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Kda); }
 int Geometry::mla_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Mla); }
 bool Geometry::attn_windowed() const {
@@ -197,19 +218,54 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
         shapes.push_back({{H}, 1, AQ, wg::Epilogue::Store});
         shapes.push_back({{H}, 1, F, wg::Epilogue::Store});
     }
-    if (g.kda_layers() > 0) {   // q|k|v with the decay and gate projections; each alone; the output
-        shapes.push_back({{C, VD, VD}, 3, H, wg::Epilogue::Store});
-        shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
-        shapes.push_back({{VD}, 1, H, wg::Epilogue::Store});
-        shapes.push_back({{H}, 1, VD, wg::Epilogue::Add});
-    }
     if (g.gdn_layers() > 0) {
         shapes.push_back({{C, VD}, 2, H, wg::Epilogue::Store});
         shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
         shapes.push_back({{VD}, 1, H, wg::Epilogue::Store});
         shapes.push_back({{H}, 1, VD, wg::Epilogue::Add});
     }
+    // KDA and MLA layers' products, Q8 planes among their formats (a routed-expert model's decode windows read them so)
+    std::vector<Shape> q8_shapes;
+    if (g.kda_layers() > 0) {   // q|k|v with the decay and gate projections; each alone; the output
+        q8_shapes.push_back({{C, VD, VD}, 3, H, wg::Epilogue::Store});
+        q8_shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
+        q8_shapes.push_back({{VD}, 1, H, wg::Epilogue::Store});
+        q8_shapes.push_back({{H}, 1, VD, wg::Epilogue::Add});
+    }
+    if (g.mla_layers() > 0) {   // the down projections; q_b; the output; and the FFNs (the shared expert, the dense one)
+        const int64_t nh = g.n_head;
+        q8_shapes.push_back({{(int64_t) g.mla_q_rank + g.mla_row()}, 1, H, wg::Epilogue::Store});
+        q8_shapes.push_back({{nh * (g.mla_nope + g.mla_rope)}, 1, g.mla_q_rank, wg::Epilogue::Store});
+        q8_shapes.push_back({{H}, 1, nh * g.mla_v, wg::Epilogue::Add});
+    }
+    if (!q8_shapes.empty()) {
+        for (const int64_t ff : {(int64_t) F, (int64_t) g.shared_ff()}) {
+            q8_shapes.push_back({{ff, ff}, 2, H, wg::Epilogue::SwiGLU});
+            q8_shapes.push_back({{ff}, 1, H, wg::Epilogue::Store});
+            q8_shapes.push_back({{H}, 1, ff, wg::Epilogue::Add});
+        }
+        q8_shapes.push_back({{g.n_vocab}, 1, H, wg::Epilogue::Store});
+    }
     partial = tickets = 0;
+    for (const Shape& sh : q8_shapes)
+        for (const wg::Format f : {wg::Format::F8, wg::Format::Nvfp4, wg::Format::Bf16, wg::Format::Q8}) {
+            if (sh.K <= 0 || sh.K % 256 != 0) continue;
+            wg::Call c;
+            c.fmt = f;
+            c.K = sh.K;
+            c.n = sh.n;
+            c.epi = sh.epi;
+            bool ok = true;
+            for (int i = 0; i < sh.n; ++i) {
+                c.m[i].rows = sh.rows[i];
+                ok = ok && sh.rows[i] > 0 && (f == wg::Format::F8 || f == wg::Format::Q8 || sh.rows[i] % 128 == 0);
+            }
+            if (!ok || (f != wg::Format::Nvfp4 && f != wg::Format::Q8 && sh.epi == wg::Epilogue::SwiGLU)) continue;
+            size_t p, t;
+            wg::workspace_need(c, p, t);
+            partial = std::max(partial, p * (rows / wg::kRows));
+            tickets = std::max(tickets, t * (rows / wg::kRows));
+        }
     for (const Shape& sh : shapes)
         for (const wg::Format f : {wg::Format::F8, wg::Format::Nvfp4, wg::Format::Bf16}) {
             if (sh.K <= 0 || sh.K % 256 != 0) continue;
@@ -238,6 +294,8 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
+    if (g.mla_layers() > 0)
+        f += W * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context) + 8 * 64;
     if (g.kda_layers() > 0)   // KDA: per layer the conv's past rows and the window's q|k|v, and the fronts, until the commit
         f += (size_t) g.kda_layers() * ((W + 3) * (size_t) g.conv_channels() + W * kda_front_floats(g)) +
              W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + 4 * 64;
@@ -270,9 +328,12 @@ size_t chunk_bytes(const Geometry& g, size_t T, int64_t max_context) {
                                         : 0;
     const size_t conv = g.short_conv_layers() ? T * 4 * H * 4 + 2 * 256 : 0;
     const size_t kda = g.kda_layers() ? ((T + 3) * C + T * kda_front_floats(g) + 3 * T * VD + T * HV) * 4 + 6 * 256 : 0;
+    const size_t mla = g.mla_layers() ? (T * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context)) * 4 +
+                                            8 * 256
+                                      : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     const size_t hc = g.hc_streams ? T * 2 * H * 2 + T * kernels::kHc2Coef * 4 + 2 * 256 : 0;   // the streams, coefficients
-    return keep + hc + std::max({gdn, attn, conv, kda, ffn}) + T * 4 * 6 + 32 * 256;
+    return keep + hc + std::max({gdn, attn, conv, kda, mla, ffn}) + T * 4 * 6 + 32 * 256;
 }
 
 }  // namespace
@@ -448,7 +509,8 @@ bool Model::ready_products(std::string& err) {
                 if (l->w) ls.push_back(l);
     }
     for (const Layer* Lp : all)
-        for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
+        for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->f, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->mla.qkv_a, &Lp->mla.q_b,
+                                &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
         if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
@@ -519,6 +581,10 @@ bool Model::ensure_chunk(std::string& err) {
         b.beta = pre_arena.take<float>(T * HV);
         b.ab = pre_arena.take<float>(T * 2 * HV);
         b.work = pre_arena.take_bytes(kernels::gdn_work_bytes(T, HV));
+        pre_arena.rewind(phase);
+    }
+    if (gg.mla_layers()) {
+        take_mla(gg, pre_arena, T, o.max_context, b.mla);
         pre_arena.rewind(phase);
     }
     if (gg.kda_layers()) {
@@ -683,8 +749,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
-    if (g.mla_layers() > 0) {   // (temporary: step 4 of the Ling 3.0 port)
-        err = o.arch + ": MLA layers do not run yet";
+    if (g.mla_layers() > 0 && o.max_context > kernels::mla::kMaxCells) {   // (the merge's split past it is to come)
+        err = o.arch + ": MLA layers attend " + std::to_string(kernels::mla::kMaxCells) + " cells at most for now: --max-context " +
+              std::to_string(kernels::mla::kMaxCells) + " or less";
         return nullptr;
     }
     if (g.kda_layers() > 0 && o.sessions > 1) {   // (temporary: the batch windows' KDA segments are not built)
@@ -851,6 +918,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             return nullptr;
         }
     }
+    if (g.mla_layers() > 0) take_mla(g, a, W, o.max_context, b.mla);
     if (g.kda_layers() > 0) {
         const size_t ng = (size_t) m->n_gdn, C = (size_t) g.conv_channels();
         b.rec_qkv = a.take<float>(ng * (W + 3) * C);

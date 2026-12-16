@@ -1,0 +1,231 @@
+// src/kernels/cuda/mla_latent.cu - see mla_latent.hpp: absorbed multi-head latent attention over FP16 latent cells.
+//
+// prep, query and heads_out are a block a row (a row and head); attend scores 64-cell chunks of each row with the shared
+// latent MQA chunk (mqa_chunk.cuh) and merges a row's chunks in order with no sink, kRowGroup rows a launch pair.
+#include "basalt/kernels/mla_latent.hpp"
+#include "basalt/kernels/mqa_chunk.cuh"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+
+namespace basalt::kernels::mla {
+namespace {
+
+constexpr int kThreads = 256;
+
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int w = 0; w < (int) (blockDim.x >> 5); ++w) s += red[w];
+    return s;
+}
+
+// pair i of a row's rope dims turned by pos * theta^(-2i / kRope) (the reference's fp32 inv_freq and angle)
+__device__ __forceinline__ void turn(float a, float b, int i, float pos, float theta, float& oa, float& ob) {
+    const float inv = 1.0f / powf(theta, (float) (2 * i) / (float) kRope);
+    const float ang = pos * inv;
+    const float c = cosf(ang), s = sinf(ang);
+    oa = a * c - b * s;
+    ob = b * c + a * s;
+}
+
+__global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict__ x, int ld, int q_rank,
+                                                        const float* __restrict__ q_norm, const float* __restrict__ kv_norm,
+                                                        float eps, const int32_t* __restrict__ pos,
+                                                        const int32_t* __restrict__ first, float theta,
+                                                        float* __restrict__ q_out, __half* __restrict__ cache) {
+    __shared__ float red[kThreads / 32];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float* r = x + (size_t) t * ld;
+    float sq = 0.f;
+    for (int i = tid; i < q_rank; i += kThreads) sq = fmaf(r[i], r[i], sq);
+    const float qs = rsqrtf(block_sum(sq, red) / (float) q_rank + eps);
+    for (int i = tid; i < q_rank; i += kThreads) q_out[(size_t) t * q_rank + i] = r[i] * qs * q_norm[i];
+    const float* lat = r + q_rank;
+    float sl = 0.f;
+    for (int i = tid; i < kLatent; i += kThreads) sl = fmaf(lat[i], lat[i], sl);
+    const float ls = rsqrtf(block_sum(sl, red) / (float) kLatent + eps);
+    __half* cell = cache + (size_t) (first[0] + t) * kRow;
+    for (int i = tid; i < kLatent; i += kThreads) cell[i] = __float2half_rn(lat[i] * ls * kv_norm[i]);
+    if (tid < kRope / 2) {
+        float a, b;
+        turn(lat[kLatent + 2 * tid], lat[kLatent + 2 * tid + 1], tid, (float) pos[3 * t], theta, a, b);
+        cell[kLatent + 2 * tid] = __float2half_rn(a);
+        cell[kLatent + 2 * tid + 1] = __float2half_rn(b);
+    }
+}
+
+// a Q8_0 row's dot with x (cols values): blocks of an fp16 scale and 32 int8 codes
+__device__ __forceinline__ float q8_dot(const uint8_t* row, const float* x, int cols) {
+    float acc = 0.f;
+    for (int b = 0; b < cols / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
+        float s = 0.f;
+#pragma unroll 8
+        for (int j = 0; j < 32; ++j) s = fmaf((float) q[j], x[b * 32 + j], s);
+        acc = fmaf(d, s, acc);
+    }
+    return acc;
+}
+
+__global__ void __launch_bounds__(kThreads) query_kernel(const float* __restrict__ q, const uint8_t* __restrict__ k_b,
+                                                         const int32_t* __restrict__ pos, float theta, int heads, int nope,
+                                                         float* __restrict__ qcur) {
+    extern __shared__ float qn[];   // the head's nope values
+    const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const float* qh = q + ((size_t) t * heads + h) * (nope + kRope);
+    for (int i = tid; i < nope; i += kThreads) qn[i] = qh[i];
+    __syncthreads();
+    float* out = qcur + ((size_t) t * heads + h) * kRow;
+    const size_t row_bytes = (size_t) nope / 32 * 34;
+    const uint8_t* kh = k_b + (size_t) h * kLatent * row_bytes;
+    for (int r = tid; r < kLatent; r += kThreads) out[r] = q8_dot(kh + (size_t) r * row_bytes, qn, nope);
+    if (tid < kRope / 2) {
+        float a, b;
+        turn(qh[nope + 2 * tid], qh[nope + 2 * tid + 1], tid, (float) pos[3 * t], theta, a, b);
+        out[kLatent + 2 * tid] = a;
+        out[kLatent + 2 * tid + 1] = b;
+    }
+}
+
+struct RowF16 {   // a cell: kRow FP16 values
+    using Raw4 = uint2;
+    using Raw2 = uint32_t;
+    using RawR = uint32_t;
+    using Scales = mqa::NoScales;
+    static constexpr int kRowBytes = kRow * 2;
+    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
+    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint2*>(r)[i]; }
+    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r)[i]; }
+    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + kLatent * 2)[i]; }
+    static __device__ __forceinline__ void f16x2(uint32_t v, float k[2]) {
+        const __half2 h = *reinterpret_cast<const __half2*>(&v);
+        const float2 f = __half22float2(h);
+        k[0] = f.x;
+        k[1] = f.y;
+    }
+    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) { f16x2(v.x, k); f16x2(v.y, k + 2); }
+    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { f16x2(v, k); }
+    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { f16x2(v, k); }
+};
+
+// block (chunk c, head group g, row t0 + ty): HB heads' scores of the chunk's cells up to the row's own, their softmax
+// statistics and weighted latent sums, into the row group's partials [row][head][chunk]
+template <int HB>
+__global__ void __launch_bounds__(mqa::kThreads) chunk_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
+                                                             const int32_t* __restrict__ first, int t0, int heads, int n_ch,
+                                                             float scale, float* __restrict__ op, float* __restrict__ ml) {
+    __shared__ __align__(16) float4 qs[HB * kRow / 4];
+    __shared__ float sc[HB][mqa::kChunk];
+    __shared__ int rowid[mqa::kChunk];
+    const int c = blockIdx.x, h0 = blockIdx.y * HB, ty = blockIdx.z, tid = threadIdx.x;
+    const int t = t0 + ty;
+    const int last = first[0] + t;   // the row's own cell
+    const size_t head0 = (size_t) ty * heads + h0;
+    float* mlp0 = ml + (head0 * n_ch + c) * 2;
+    float* o0 = op + (head0 * n_ch + c) * kLatent;
+    if (c * mqa::kChunk > last) {   // past the row: an empty chunk (the merge skips it)
+        if (tid < HB) {
+            mlp0[(size_t) tid * n_ch * 2] = -INFINITY;
+            mlp0[(size_t) tid * n_ch * 2 + 1] = 0.f;
+        }
+        return;
+    }
+    const float4* qg = reinterpret_cast<const float4*>(qcur + ((size_t) t * heads + h0) * kRow);
+    for (int i = tid; i < HB * kRow / 4; i += mqa::kThreads) qs[i] = qg[i];
+    if (tid < mqa::kChunk) {
+        const int cell = c * mqa::kChunk + tid;
+        rowid[tid] = cell <= last ? cell : -1;
+    }
+    __syncthreads();
+    mqa::chunk<RowF16, RowF16, HB, kRope>(false, cache, scale, qs, sc, rowid, mlp0, (size_t) n_ch * 2, o0, (size_t) n_ch * kLatent);
+}
+
+template <int HB>
+__global__ void __launch_bounds__(kLatent / 2) merge_kernel(const float* __restrict__ op, const float* __restrict__ ml, int t0,
+                                                            int heads, int n_ch, float* __restrict__ o_lat) {
+    extern __shared__ float scratch[];
+    __shared__ float sinks[HB];
+    const int h0 = blockIdx.x * HB, ty = blockIdx.y, tid = threadIdx.x;
+    if (tid < HB) sinks[tid] = -INFINITY;   // no sink: it adds nothing to the denominator
+    __syncthreads();
+    const size_t head0 = (size_t) ty * heads + h0;
+    float2 out[HB];
+    mqa::merge<HB, false>(op + head0 * n_ch * kLatent, (size_t) n_ch * kLatent, ml + head0 * n_ch * 2, (size_t) n_ch * 2, n_ch,
+                          sinks, scratch, out);
+    const size_t row = (size_t) (t0 + ty) * heads + h0;
+#pragma unroll
+    for (int h = 0; h < HB; ++h) reinterpret_cast<float2*>(o_lat + (row + h) * kLatent)[tid] = out[h];
+}
+
+__global__ void __launch_bounds__(128) heads_out_kernel(const float* __restrict__ o_lat, const uint8_t* __restrict__ v_b,
+                                                        const float* __restrict__ gate, int heads, int v, float* __restrict__ y) {
+    __shared__ float lat[kLatent];
+    const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const float* l = o_lat + ((size_t) t * heads + h) * kLatent;
+    for (int i = tid; i < kLatent; i += blockDim.x) lat[i] = l[i];
+    __syncthreads();
+    const float g = 1.0f / (1.0f + expf(-gate[(size_t) t * heads + h]));
+    const size_t row_bytes = (size_t) kLatent / 32 * 34;
+    const uint8_t* vh = v_b + (size_t) h * v * row_bytes;
+    for (int r = tid; r < v; r += blockDim.x) y[((size_t) t * heads + h) * v + r] = g * q8_dot(vh + (size_t) r * row_bytes, lat, kLatent);
+}
+
+}  // namespace
+
+void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const float* kv_norm, float eps, const int32_t* pos,
+          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream) {
+    if (T <= 0) return;
+    prep_kernel<<<T, kThreads, 0, (cudaStream_t) stream>>>(x, ld, q_rank, q_norm, kv_norm, eps, pos, first, theta, q_out,
+                                                           reinterpret_cast<__half*>(cache));
+}
+
+void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream) {
+    if (T <= 0) return;
+    query_kernel<<<dim3((unsigned) heads, (unsigned) T), kThreads, (size_t) nope * sizeof(float), (cudaStream_t) stream>>>(
+        q, (const uint8_t*) k_b, pos, theta, heads, nope, qcur);
+}
+
+size_t attend_scratch_floats(int heads, int max_cells) {
+    const size_t n_ch = (size_t) (max_cells + mqa::kChunk - 1) / mqa::kChunk;
+    return (size_t) kRowGroup * heads * n_ch * (kLatent + 2);
+}
+
+void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int T, int heads, int max_cells, float scale,
+            float* scratch, float* o_lat, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int n_ch = (max_cells + mqa::kChunk - 1) / mqa::kChunk;
+    float* op = scratch;
+    float* ml = scratch + (size_t) kRowGroup * heads * n_ch * kLatent;
+    const int hb = heads % 16 == 0 ? 16 : 8;
+    const size_t merge_smem = (size_t) mqa::merge_scratch_floats(hb, n_ch) * sizeof(float);
+    for (int t0 = 0; t0 < T; t0 += kRowGroup) {
+        const int n = T - t0 < kRowGroup ? T - t0 : kRowGroup;
+        // qcur and o_lat are the whole window's: the group's rows are read and written at t0 .. t0 + n - 1
+        if (hb == 16) {
+            chunk_kernel<16><<<dim3((unsigned) n_ch, (unsigned) (heads / 16), (unsigned) n), mqa::kThreads, 0, s>>>(
+                qcur, (const uint8_t*) cache, first, t0, heads, n_ch, scale, op, ml);
+            merge_kernel<16><<<dim3((unsigned) (heads / 16), (unsigned) n), kLatent / 2, merge_smem, s>>>(op, ml, t0, heads, n_ch, o_lat);
+        } else {
+            chunk_kernel<8><<<dim3((unsigned) n_ch, (unsigned) (heads / 8), (unsigned) n), mqa::kThreads, 0, s>>>(
+                qcur, (const uint8_t*) cache, first, t0, heads, n_ch, scale, op, ml);
+            merge_kernel<8><<<dim3((unsigned) (heads / 8), (unsigned) n), kLatent / 2, merge_smem, s>>>(op, ml, t0, heads, n_ch, o_lat);
+        }
+    }
+}
+
+void heads_out(const float* o_lat, const void* v_b, const float* gate, int T, int heads, int v, float* y, void* stream) {
+    if (T <= 0) return;
+    heads_out_kernel<<<dim3((unsigned) heads, (unsigned) T), 128, 0, (cudaStream_t) stream>>>(o_lat, (const uint8_t*) v_b, gate,
+                                                                                            heads, v, y);
+}
+
+}  // namespace basalt::kernels::mla
