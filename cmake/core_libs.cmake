@@ -116,6 +116,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
                         src/kernels/cuda/gdn_window.cu
+                        src/kernels/cuda/kda.cu src/kernels/cuda/kda_front.cu src/kernels/cuda/kda_norm.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/dense_ops.cu

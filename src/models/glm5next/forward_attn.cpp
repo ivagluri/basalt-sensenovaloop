@@ -21,9 +21,9 @@
 #include "models/glm5next/kernels/head_transpose.hpp"
 #include "models/glm5next/kernels/idx_score.hpp"
 #include "models/glm5next/kernels/idx_select.hpp"
-#include "models/glm5next/kernels/kda.hpp"
-#include "models/glm5next/kernels/kda_front.hpp"
-#include "models/glm5next/kernels/kda_norm.hpp"
+#include "basalt/kernels/kda.hpp"
+#include "basalt/kernels/kda_front.hpp"
+#include "basalt/kernels/kda_norm.hpp"
 #include "models/glm5next/kernels/kpool.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/model.hpp"
@@ -41,6 +41,12 @@
 #include <vector>
 
 namespace basalt::models::glm5next {
+
+using kernels::kda_front;
+using kernels::kda_front_rows;
+using kernels::kda_norm;
+using kernels::kda_scan;
+using kernels::kda_step;
 
 namespace {
 

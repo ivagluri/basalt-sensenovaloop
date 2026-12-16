@@ -1,4 +1,4 @@
-// src/models/glm5next/kernels/kda_front.cu - see kda_front.hpp: the KDA front for one token (conv+SiLU, q/k L2 norm,
+// src/kernels/cuda/kda_front.cu - see kda_front.hpp: the KDA front for one token (conv+SiLU, q/k L2 norm,
 // the per-channel decay and beta).
 //
 // One block per head, one thread per channel. The thread convolves its channel in all three streams (the window is
@@ -6,11 +6,11 @@
 // butterfly. Then the gates: the decay is exp(kGateLowerBound * sigmoid(-a[head] * (a + dt))) - the bounded smooth
 // form of the reference with a gate lower bound (a = ssm_a = -exp(A_log), per head), beta is sigmoid.
 // hc <= 1024 (the model's is 128).
-#include "models/glm5next/kernels/kda_front.hpp"
+#include "basalt/kernels/kda_front.hpp"
 
 #include <cuda_runtime.h>
 
-namespace basalt::models::glm5next {
+namespace basalt::kernels {
 namespace {
 
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -124,4 +124,4 @@ void kda_front_rows(const float* ext, const float* conv, const float* a, const f
         fronts + 4 * n, hc, tok);
 }
 
-}  // namespace basalt::models::glm5next
+}  // namespace basalt::kernels

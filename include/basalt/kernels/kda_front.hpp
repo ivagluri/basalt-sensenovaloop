@@ -1,4 +1,4 @@
-// src/models/glm5next/kernels/kda_front.hpp - see kda_front.cu: the KDA per-token front, the work in front of the
+// include/basalt/kernels/kda_front.hpp - see kda_front.cu: the KDA per-token front, the work in front of the
 // recurrence (kda.hpp) on the raw projections of one token.
 //
 // The model's KDA block projects q, k and v at 64 heads x 128 (8192 channels each, tensor names attn_q/k/v), runs a
@@ -15,7 +15,7 @@
 
 #include <cuda_runtime.h>
 
-namespace basalt::models::glm5next {
+namespace basalt::kernels {
 
 /// One token's front for `n_heads` heads of `hc` channels each (the model: 64 heads x 128).
 ///   x      [3 * n_heads * hc] f32   this token's raw q projection; `x + s * x_stride` is stream s (q, k, v)
@@ -49,4 +49,4 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
 void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
                     const float* b_raw, float* fronts, int rows, int n_heads, int hc, cudaStream_t stream);
 
-}  // namespace basalt::models::glm5next
+}  // namespace basalt::kernels

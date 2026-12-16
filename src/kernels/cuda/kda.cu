@@ -1,4 +1,4 @@
-// src/models/glm5next/kernels/kda.cu - see kda.hpp: the recurrent KDA step (gated delta rule, per-channel decay).
+// src/kernels/cuda/kda.cu - see kda.hpp: the recurrent KDA step (gated delta rule, per-channel decay).
 //
 // One block per head, one thread per value channel (one state row). The head's q, k and the decay factor live in
 // shared memory; each thread streams its own row from the state twice - once to accumulate the two dot products
@@ -6,13 +6,13 @@
 // nothing but scalars in registers. The read o = (h_new) q = dot(row .* g, q) + u * dot(q, k), so it needs no
 // third pass. dk <= 256 and a multiple of 4 (the model's is 128); the block is dv rounded to a warp multiple (the
 // model's is 128 too), and the head's row-owning threads are the first dv of it.
-#include "models/glm5next/kernels/kda.hpp"
+#include "basalt/kernels/kda.hpp"
 
 #include <cuda_runtime.h>
 
 #include <type_traits>
 
-namespace basalt::models::glm5next {
+namespace basalt::kernels {
 namespace {
 
 constexpr int kMaxDk = 256;
@@ -65,16 +65,17 @@ template <int DK>
 constexpr int kScanRows = DK < 32 ? DK : 32;
 
 template <int DK>
-__global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restrict__ state, const float* __restrict__ fronts,
-                                                            float* __restrict__ out, float* __restrict__ first,
-                                                            int rows, int n_heads, int dv) {
+__global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restrict__ state, const float* __restrict__ src,
+                                                            const float* __restrict__ fronts, float* __restrict__ out,
+                                                            float* __restrict__ first, int rows, int n_heads, int dv) {
     constexpr int RB = kScanRows<DK>;
     constexpr int PER = (DK + RB - 1) / RB;   // channels of q, k and g a thread brings in per token
     __shared__ __align__(16) float sqg[DK], skg[DK], sk[DK], sg[DK];
     const int splits = dv / RB;
     const int head = blockIdx.x / splits, r0 = (blockIdx.x % splits) * RB, tid = threadIdx.x;
     const size_t n = (size_t) n_heads * DK, front = 4 * n + 2 * (size_t) n_heads, nv = (size_t) n_heads * dv;
-    float* hs = state + ((size_t) head * dv + r0 + tid) * DK;
+    const size_t at = ((size_t) head * dv + r0 + tid) * DK;
+    const float* hs = (src ? src : state) + at;
     float row[DK];
 #pragma unroll
     for (int j = 0; j < DK; ++j) row[j] = hs[j];
@@ -126,18 +127,20 @@ __global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restri
             for (int j = 0; j < DK; ++j) fs[j] = row[j];
         }
     }
+    if (state == nullptr) return;
+    float* hd = state + at;
 #pragma unroll
-    for (int j = 0; j < DK; ++j) hs[j] = row[j];
+    for (int j = 0; j < DK; ++j) hd[j] = row[j];
 }
 
 }  // namespace
 
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream, float* first) {
-    if (rows <= 0 || n_heads <= 0 || dv != dk) return false;
+              cudaStream_t stream, float* first, const float* src) {
+    if (rows <= 0 || n_heads <= 0 || dv != dk || (state == nullptr && src == nullptr)) return false;
     const auto go = [&](auto tag) {
         constexpr int DK = decltype(tag)::value, RB = kScanRows<DK>;
-        kda_scan_kernel<DK><<<n_heads * (dv / RB), RB, 0, stream>>>(state, fronts, out, first, rows, n_heads, dv);
+        kda_scan_kernel<DK><<<n_heads * (dv / RB), RB, 0, stream>>>(state, src, fronts, out, first, rows, n_heads, dv);
         return true;
     };
     switch (dk) {
@@ -156,4 +159,4 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
     kda_step_kernel<<<n_heads, threads, 0, stream>>>(const_cast<float*>(state), q, k, v, g, beta, out, dk, dv);
 }
 
-}  // namespace basalt::models::glm5next
+}  // namespace basalt::kernels

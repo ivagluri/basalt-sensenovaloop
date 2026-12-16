@@ -1,14 +1,14 @@
-// src/models/glm5next/kernels/kda_norm.cu - see kda_norm.hpp: the KDA gated output norm.
+// src/kernels/cuda/kda_norm.cu - see kda_norm.hpp: the KDA gated output norm.
 //
 // One warp per row, lane owns channels q*32 + lane for q in [0, hd/32) - a fixed q-major layout so the sum of squares
 // folds in a set order: the lane's q-chain first, then the warp butterfly (shfl_down, 16..1), which the test's oracle
 // mirrors exactly. o and z are staged in registers (hd <= 1024, the model's is 128), everything in fp32 like the
 // reference.
-#include "models/glm5next/kernels/kda_norm.hpp"
+#include "basalt/kernels/kda_norm.hpp"
 
 #include <cuda_runtime.h>
 
-namespace basalt::models::glm5next {
+namespace basalt::kernels {
 namespace {
 
 constexpr int kMaxQ = 32;  // hd <= 1024
@@ -51,4 +51,4 @@ void kda_norm(const float* o, const float* z, const float* w, float* out, int n_
     kda_norm_kernel<<<(n_rows + warps - 1) / warps, warps * 32, 0, stream>>>(o, z, w, out, n_rows, hd, eps);
 }
 
-}  // namespace basalt::models::glm5next
+}  // namespace basalt::kernels

@@ -3,7 +3,7 @@
 // The oracle is the recurrence from kda.hpp written in plain float in the same operation order the kernel uses (the
 // shared products q*g / k*g, the ascending dot(q,k), the fmaf update), so agreement is exact up to fmaf contraction.
 // Two steps in sequence, so a carry of the state into a second step is checked too. Random inputs from a fixed seed.
-#include "models/glm5next/kernels/kda.hpp"
+#include "basalt/kernels/kda.hpp"
 
 #include <cuda_runtime.h>
 
@@ -121,7 +121,7 @@ int main() {
             cudaMemcpy(d_v, sv.data(), n_v * 4, cudaMemcpyHostToDevice);
             cudaMemcpy(d_g, sg.data(), n_q * 4, cudaMemcpyHostToDevice);
             cudaMemcpy(d_beta, sb.data(), kHeads * 4, cudaMemcpyHostToDevice);
-            basalt::models::glm5next::kda_step(d_state, d_q, d_k, d_v, d_g, d_beta, d_out, kHeads, kDk, kDv, 0);
+            basalt::kernels::kda_step(d_state, d_q, d_k, d_v, d_g, d_beta, d_out, kHeads, kDk, kDv, 0);
             check(cudaGetLastError() == cudaSuccess, "kernel launches");
             check(cudaDeviceSynchronize() == cudaSuccess, "kernel runs");
             cudaMemcpy(out_gpu.data(), d_out, n_v * 4, cudaMemcpyDeviceToHost);
