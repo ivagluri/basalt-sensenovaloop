@@ -68,8 +68,10 @@ Qwen3.8's UBTree uses; what Ling adds is a tree through its two mixers:
 
 `--spec N` sets the tree's nodes a window: 8 by default with the drafter in the pack, 16 at most, 0 turns drafting off.
 Drafting writes the same greedy tokens as decoding without it (256 tokens on three prompts, at 16 nodes), and the kernel
-tests hold every node of a tree to the bits of its own chain (`kda_scan_parity`, `mla_latent_parity`). A slot's own
-buffers are 454 MiB with the drafter (124 MiB without): the drafter's keys and values of the whole context.
+tests hold every node of a tree to the bits of its own chain (`kda_scan_parity`, `mla_latent_parity`). The drafter
+keeps its own keys and values for every position, 40 KiB a token, reserved per slot for the whole `--max-context`: a
+slot's own buffers are 124 MiB without drafts, 454 MiB at a context of 8,192 and 5.25 GiB at 131,072. At the full
+context that leaves room for one drafting conversation; set `--max-context` to what the conversations need.
 
 ## Measurements
 
@@ -101,6 +103,22 @@ at 12.3k and 7.6k (Q8_0) or 11.1k (Q4_K_M).
   places. Against a reference that uses the pack's own rounded weights, two of four agree in full and two leave it at
   such a near-tie.
 
+Long prompts, against a reference on the CPU in fp32 with the pack's own rounded weights (the prompt read in chunks of
+256 through its cache, then 64 greedy tokens; the bench's prefill text repeated to the length):
+
+| prompt | read in | against the reference |
+| ---: | ---: | --- |
+| 32,704 | 5.1 s | 11 tokens, then a near-tie (logits 25.19 and 25.17); with its token given, the other 18 to the end |
+| 80,000 | 35.2 s | 11 tokens, then the same near-tie (25.31 and 25.28); with its token given, the other 21 to the end |
+| 131,008 | 94.6 s | no reference: it needs more than the machine's 62 GB of RAM |
+
+- The 131,008-token prompt and its 64 tokens fill the context to its last position (131,071). With the drafter the
+  tokens at 32,704 and 131,008 are the same as without it and as the plain pack's.
+- Drafting at depth costs more than it returns on this text: at 32,704 a token alone takes 4.3 ms, a window of 4 rows
+  10.0 ms and of 8 rows 17.6 ms (each row attends every cell), plus 3.5 ms for the draft. 32 tokens took 136 ms
+  without drafts, 161 ms at 4 nodes and 211 ms at 8, with 53% and 32% of the drafts accepted. It is not turned off by
+  depth.
+
 Quality against the BF16 checkpoint, on the [quality suite](../precision/quality-suite.md) (417 conversations,
 198,581 assistant rows; the reference from vLLM 0.35.0 on the checkpoint at `9a98e35f`, 4 GB of it offloaded to the CPU;
 `basalt-bench --quality ref_assistant.safetensors --quality-max-context 34000`):
@@ -129,7 +147,8 @@ every slot's tokens equal its run alone (`tools/batch_identity.py`):
 - `--diag-batch-check` passes (224 windows of 4 sessions, and a 10,243-token prompt read beside their rounds). A
   session keeps a batch window's rows of its own until its commit, 32 MiB a slot (a slot's own buffers are 124 MiB).
 
-With the drafter, 512 tokens each, the same run (`--spec 0` beside it, on the drafter's pack):
+With the drafter, 512 tokens each, the same run at the engine's default context of 8,192 (`--spec 0` beside it, on the
+drafter's pack):
 
 | slots | 1 | 2 | 4 | 8 | 16 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -154,23 +173,27 @@ card's row: one run):
 | 64 a layer, rest in RAM | 11,608 | 9,956 | 267 | 315 | 299 |
 | 32 a layer, rest in RAM | 9,779 | 9,727 | 177 | 264 | 232 |
 | 32 a layer, all 128 on an RTX 5060 Ti | 1,712 | 2,671 | 209 | 201 | 208 |
+| 9 a layer, rest in RAM (the least memory) | 8,148 | | 121 | 150 | 141 |
 
 - KLD on the suite's smoke slice (21 conversations, 11,898 rows): 0.0194 ± 0.0037 with every expert on the card, the
   same with 32 a layer and the rest in RAM, and the same to the last digit with the second card.
 - The batch and mixed-step checks pass with experts in RAM and on the second card (`--diag-tier-frozen`).
 - With the second card a prompt copies its experts to the main card through the host, which is what slows it.
-- `--vram-reserve-mib 13000` (3 GiB left of 16) does not start: "not enough device memory for the expert tier". The
-  smallest card the model starts on has not been found.
+- The least memory: with `--max-context 9216` the model starts with 4.8 GiB of the card free
+  (`--vram-reserve-mib 11400` on the 16 GiB card: 9 experts a layer on the card, 0.67 GiB of cells) and does not with
+  4.6 GiB ("not enough device memory for the expert tier"). Its structured run wrote 7,629 tokens where the others
+  write 8,031; not looked into.
 
 - The RTX 5060 Ti gives other last bits than the RTX 5070 Ti from the same build (greedy output leaves the references at
   different near-ties); the cause has not been looked for.
 
 ## Open
 
-- The smallest card: how little VRAM the model starts with, and the speed there.
 - A per-layer profile of a many-slot step (the estimate above is not measured).
-- Prompts of 32k and 128k against a reference.
+- A reference at the full context (the CPU one needs more RAM than the machine has).
+- Drafting at depth: a draft row costs a full pass over the cells, so drafts lose at 32k on ordinary text.
 - Drafting with four conversations or more: slower than without, and still on. Not looked into: fewer draft rows a
   slot there, or none.
-- The drafter's memory: 330 MiB a slot for its keys and values at the full context.
+- The drafter's memory: 40 KiB a token a slot, reserved for the whole context (5.1 GiB at 131,072). Not tried: its
+  cells in the pool beside the target's, or a quantized format.
 - For a short prompt the KDA layers are now the largest share of the time.
