@@ -83,12 +83,32 @@ every slot's tokens equal its run alone (`tools/batch_identity.py`):
   give under 7 times one slot; where the rest goes has not been profiled.
 - `--diag-batch-check` passes (224 windows of 4 sessions, and a 10,243-token prompt read beside their rounds). A
   session keeps a batch window's rows of its own until its commit, 32 MiB a slot (a slot's own buffers are 124 MiB).
+
+Experts off the card (`--expert-cache N` holds N of the 2,944 experts on the card; the rest are computed from RAM by
+the CPU pool, or by a second card with `--gpu 0,1 --gpu-mode peer`), same card and bench, two runs each (the second
+card's row: one run):
+
+| experts on the card | prompt 4k | prompt 16k | decode conv | struct | prose |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| all (128 a layer) | 16,134 | 10,126 | 369 | 344 | 371 |
+| 96 a layer, rest in RAM | 14,255 | 10,084 | 320 | 323 | 338 |
+| 64 a layer, rest in RAM | 11,608 | 9,956 | 267 | 315 | 299 |
+| 32 a layer, rest in RAM | 9,779 | 9,727 | 177 | 264 | 232 |
+| 32 a layer, all 128 on an RTX 5060 Ti | 1,712 | 2,671 | 209 | 201 | 208 |
+
+- KLD on the suite's smoke slice (21 conversations, 11,898 rows): 0.0194 ± 0.0037 with every expert on the card, the
+  same with 32 a layer and the rest in RAM, and the same to the last digit with the second card.
+- The batch and mixed-step checks pass with experts in RAM and on the second card (`--diag-tier-frozen`).
+- With the second card a prompt copies its experts to the main card through the host, which is what slows it.
+- `--vram-reserve-mib 13000` (3 GiB left of 16) does not start: "not enough device memory for the expert tier". The
+  smallest card the model starts on has not been found.
+
 - The RTX 5060 Ti gives other last bits than the RTX 5070 Ti from the same build (greedy output leaves the references at
   different near-ties); the cause has not been looked for.
 
 ## Open
 
-- Experts off the card: the adapter opts into the dense stack's expert tier (RAM, a second card in `--gpu-mode peer`),
-  but neither has been run on this model.
+- The smallest card: how little VRAM the model starts with, and the speed there.
+- Where the time goes with many slots (64 slots give under 7 times one).
 - Prompts of 32k and 128k against a reference; the UBTree drafter.
 - For a short prompt the KDA layers are now the largest share of the time.
