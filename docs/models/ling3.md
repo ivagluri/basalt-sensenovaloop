@@ -61,12 +61,36 @@ at 12.3k and 7.6k (Q8_0) or 11.1k (Q4_K_M).
   leave it at a near-tie between two tokens (their logits within about 0.1), as llama.cpp's Q8_0 does at the same
   places. Against a reference that uses the pack's own rounded weights, two of four agree in full and two leave it at
   such a near-tie.
-- No KLD against BF16 has been measured yet.
+
+Quality against the BF16 checkpoint, on the [quality suite](../precision/quality-suite.md) (417 conversations,
+198,581 assistant rows; the reference from vLLM 0.35.0 on the checkpoint at `9a98e35f`, 4 GB of it offloaded to the CPU;
+`basalt-bench --quality ref_assistant.safetensors --quality-max-context 34000`):
+
+| | KLD | same top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| this pack | 0.0192 ± 0.0007 | 96.02 ± 0.13 % | 1.0209 ± 0.0009 |
+
+llama.cpp's GGUFs were not scored on it.
+
+Several conversations at once (`--max-running`, up to 64), 256 tokens each, the bench fixtures in turn, default flags;
+every slot's tokens equal its run alone (`tools/batch_identity.py`):
+
+| slots | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tok/s together | 369 | 603 | 937 | 1,315 | 1,671 | 2,053 | 2,485 |
+
+- The together numbers count the wall time from the first request to the last one's end, prompts included. 64 slots
+  give under 7 times one slot; where the rest goes has not been profiled.
+- `--diag-batch-check` passes while every session runs every window. A session that sits a window out after a window
+  of several rows comes back with a wrong KDA state: its commit reads rows of the shared scratch that the later window
+  overwrote. Served decoding without a drafter runs one row a window, which is written in place.
+- The RTX 5060 Ti gives other last bits than the RTX 5070 Ti from the same build (greedy output leaves the references at
+  different near-ties); the cause has not been looked for.
 
 ## Open
 
-- KLD and the quality suite against a BF16 reference.
-- Several conversations at once (the KDA state per conversation is not batched yet: `max_slots` is 1).
+- A batch window's rows of several per session kept past the next window (the batch check's sitting-out case), which
+  the UBTree drafter will need.
 - Experts off the card: the adapter opts into the dense stack's expert tier (RAM, a second card in `--gpu-mode peer`),
   but neither has been run on this model.
 - Prompts of 32k and 128k against a reference; the UBTree drafter.

@@ -64,13 +64,14 @@ __global__ void kda_step_kernel(float* __restrict__ state, const float* __restri
 template <int DK>
 constexpr int kScanRows = DK < 32 ? DK : 32;
 
-template <int DK>
+// SEGS: a batch window's form (kda_scan_segs), compiled apart so a lone run's kernel carries none of it.
+template <int DK, bool SEGS>
 __global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restrict__ state, const float* __restrict__ src,
                                                             const float* __restrict__ fronts, float* __restrict__ out,
                                                             float* __restrict__ first, int rows, int n_heads, int dv,
                                                             const SegRow* __restrict__ segs, size_t state_off) {
     constexpr int RB = kScanRows<DK>;
-    if (segs != nullptr) {   // a batch window: block row k is segment k's run, from its own state
+    if (SEGS) {   // a batch window: block row k is segment k's run, from its own state
         const SegRow sg = segs[blockIdx.y];
         float* own = sg.gdn + state_off;
         state = sg.n == 1 ? own : nullptr;   // a one-row segment's state goes straight back
@@ -150,7 +151,7 @@ bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_hea
     if (rows <= 0 || n_heads <= 0 || dv != dk || (state == nullptr && src == nullptr)) return false;
     const auto go = [&](auto tag) {
         constexpr int DK = decltype(tag)::value, RB = kScanRows<DK>;
-        kda_scan_kernel<DK><<<n_heads * (dv / RB), RB, 0, stream>>>(state, src, fronts, out, first, rows, n_heads, dv, nullptr, 0);
+        kda_scan_kernel<DK, false><<<n_heads * (dv / RB), RB, 0, stream>>>(state, src, fronts, out, first, rows, n_heads, dv, nullptr, 0);
         return true;
     };
     switch (dk) {
@@ -167,7 +168,7 @@ bool kda_scan_segs(const SegRow* segs, int n_segs, size_t state_off, const float
     if (n_segs <= 0 || n_heads <= 0 || dv != dk || segs == nullptr) return false;
     const auto go = [&](auto tag) {
         constexpr int DK = decltype(tag)::value, RB = kScanRows<DK>;
-        kda_scan_kernel<DK><<<dim3((unsigned) (n_heads * (dv / RB)), (unsigned) n_segs), RB, 0, stream>>>(
+        kda_scan_kernel<DK, true><<<dim3((unsigned) (n_heads * (dv / RB)), (unsigned) n_segs), RB, 0, stream>>>(
             nullptr, nullptr, fronts, out, nullptr, 0, n_heads, dv, segs, state_off);
         return true;
     };
