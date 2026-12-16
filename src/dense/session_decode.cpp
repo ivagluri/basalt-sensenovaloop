@@ -223,7 +223,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
-    if (Result s = settle(r.pos, true); !s.ok()) {
+    ctx_room_ = r.n_tokens;   // its kept rows may wait behind this window's (ctx_rows)
+    const Result s = settle(r.pos, true);
+    ctx_room_ = 0;
+    if (!s.ok()) {
         err = s.message;
         return false;
     }
@@ -304,7 +307,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const WindowScratch& b = m_.ws;
     const size_t row = (size_t) sg.row0, T = (size_t) sg.rows, H = (size_t) g_.n_embd;
     if (m_.o.drafter == Drafter::Block)
-        cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        cudaMemcpyAsync(st_.dacc + (size_t) ctx_wait_ * H, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice,
+                        v.stream);   // (behind the drafter's waiting context rows)
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
@@ -430,10 +434,27 @@ bool Session::join_commit() {
     return true;
 }
 
+// The last window's `n` kept rows (behind the waiting ones in st_.dacc) become the block drafter's context: now, or with
+// a later window's when batch_reserve says the next window's rows fit behind them.
+Result Session::ctx_rows(int n) {
+    if (!block_) return {};
+    std::string err;
+    if (n > 0 && ctx_wait_ > 0 && ctx_pos_ + ctx_wait_ != pend_pos_)   // (batch_take put the rows behind the waiting ones)
+        return fail(m_.o.arch + ": the drafter's waiting context rows are not the ones before the window's");
+    if (ctx_wait_ == 0) ctx_pos_ = pend_pos_;
+    ctx_wait_ += n;
+    if (ctx_wait_ == 0 || (ctx_room_ > 0 && ctx_wait_ + ctx_room_ <= kWindow)) return {};
+    const int rows = ctx_wait_;
+    ctx_wait_ = 0;
+    if (!block_ctx_window(m_, st_, rows, ctx_pos_, err)) return fail(err);
+    return {};
+}
+
 // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
 Result Session::settle(int64_t pos, bool defer) {
     if (pos == 0) {   // a new conversation: the running state starts empty
         pend_T_ = 0;
+        ctx_wait_ = 0;
         st_.rope_delta = 0;
         st_.tail_cell = -1;
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = 0;
@@ -459,6 +480,7 @@ Result Session::settle(int64_t pos, bool defer) {
         return {};
     }
     if (pend_T_ == 0) {
+        if (Result c = ctx_rows(0); !c.ok()) return c;
         st_.alt_ready = false;
         if (!each_later_card([&](Model&, SessionState& ss, int) { ss.alt_ready = false; }))
             return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
@@ -506,10 +528,7 @@ Result Session::settle(int64_t pos, bool defer) {
         }
     })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     if (commit_pending_ && !defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-    if (block_ && n > 0) {   // the kept rows become the block drafter's context
-        std::string err;
-        if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
-    }
+    if (Result c = ctx_rows((int) n); !c.ok()) return c;   // the kept rows become the block drafter's context
     if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
         *hist_out_ = {&st_, (int) n, pend_pos_, pend_pos_ > 0 && st_.tail_cell == pend_pos_ - 1};
         st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)

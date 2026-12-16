@@ -88,13 +88,14 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
     return err.empty();
 }
 
-void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
+void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, int64_t lead) {
     auto a = std::make_unique<ElasticArray>();
     if (!a->open(per_cell * (uint64_t) cells, err, 1)) return nullptr;
     void* p = a->data();
     arrays_.push_back(std::move(a));
     cell_.push_back(per_cell);
     fixed_.push_back(0);
+    lead_.push_back(lead);
     return p;
 }
 
@@ -121,13 +122,14 @@ void* PooledKv::add_fixed(uint64_t bytes, std::string& err) {
     arrays_.push_back(std::move(a));
     cell_.push_back(0);
     fixed_.push_back(bytes);
+    lead_.push_back(0);
     return p;
 }
 
 namespace {
 // the bytes array i of a session backing `positions` positions maps
-uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64_t capacity) {
-    return positions <= 0 ? 0 : per_cell > 0 ? std::min<uint64_t>((uint64_t) positions * per_cell, capacity) : fixed;
+uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64_t capacity, int64_t lead) {
+    return positions <= 0 ? 0 : per_cell > 0 ? std::min<uint64_t>((uint64_t) (positions + lead) * per_cell, capacity) : fixed;
 }
 }  // namespace
 
@@ -137,7 +139,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t grow = backed_ == 0 ? unmapped_ : 0;
     const uint64_t extra = grow;
-    for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity(), lead_[i]));
     if (!shared.pool.take(grow)) {
         refused = true;
         err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
@@ -148,7 +150,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     bool ok = true;
     for (size_t i = 0; i < arrays_.size() && ok; ++i) {
         const uint64_t before = arrays_[i]->backed();
-        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), keep_free, err, stream, &shared.reservoir);
+        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity(), lead_[i]), keep_free, err, stream, &shared.reservoir);
         got += arrays_[i]->backed() - before;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
@@ -169,7 +171,7 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
         const uint64_t before = arrays_[i]->backed();
-        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
+        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity(), lead_[i]), &shared.reservoir);
         freed += before - arrays_[i]->backed();
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
@@ -197,19 +199,19 @@ uint64_t PooledKv::fixed_bytes() const {
 
 uint64_t PooledKv::least_backing() const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], 1, arrays_[i]->capacity())) + arrays_[i]->backed();
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], 1, arrays_[i]->capacity(), lead_[i])) + arrays_[i]->backed();
     return n + unmapped_;
 }
 
 uint64_t PooledKv::growth(int64_t positions) const {
     uint64_t n = backed_ == 0 && positions > 0 ? unmapped_ : 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity(), lead_[i]));
     return n;
 }
 
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity(), lead_[i]));
     return n;
 }
 

@@ -360,6 +360,7 @@ struct SessionState {
     std::vector<uint16_t*> dk, dv;
     std::vector<int64_t> dcap;
     int64_t dctx_cap = 0, dctx_from = 0;         // cells; the first position its context holds
+    static constexpr int64_t kRingLead = 256;    // a pooled ring's cells past the conversation's (BlockDrafter::ring_cells)
     float* dacc = nullptr;
     int32_t* dids = nullptr;
     float* dconf = nullptr;

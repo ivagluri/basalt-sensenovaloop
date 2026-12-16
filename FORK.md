@@ -267,7 +267,11 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   nearly one path) still ran with the tree's masks in a batch window. LFM3, MiniCPM5, Nanbeige and SenseNova write the
   same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run. Serve gains a draft rule a
   model opts into (`ModelSession::solo_draft_arms`, `SoloSpecPolicy` in `src/program/serve/batch_plan.hpp`): a lone
-  conversation drafts only while its drafts pay at its depth. Only Ling turns it on.
+  conversation drafts only while its drafts pay at its depth. Only Ling turns it on. Two changes reach every dense
+  model whose block drafter attends the whole context (MiniCPM5's DSpark, Nanbeige's DFlash2, Ling's UBTree): the
+  drafter's cells come from the KV pool by position and are parked and restored with the conversation's cells, not
+  reserved and checkpointed whole; and a batch window that drafts nothing lets its context rows wait, written together
+  once in 31 rounds.
 
 ## Keeping up with Basalt
 

@@ -19,9 +19,11 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // the drafter's state, the logits and the picks on the card that holds layer 0
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
     size_t blockbytes = 0;
-    if (block) blockbytes = block_session_bytes(g, m.w.dflash);
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
+    // (a drafter that attends the whole context: its rings too)
+    const bool ring_pool = block && pooled && m.w.dflash.whole_context(m.o.max_context);
+    if (block) blockbytes = block_session_bytes(g, m.w.dflash, ring_pool);
     const bool alt = !pooled || m.sessions_made++ == 0;
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
@@ -160,8 +162,17 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.dctx_cap = bd.window + 256;
         for (size_t l = 0; l < bd.layers.size(); ++l) {
             st.dcap.push_back(bd.ring_cells(l));
-            st.dk.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
-            st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim));
+            // a ring of the pool: backed kRingLead cells past the conversation's, where a draft's block rows are written
+            const auto ring = [&]() {
+                return ring_pool ? (uint16_t*) st.pooled.add(bd.ring_row_bytes(), st.dcap.back(), err, SessionState::kRingLead)
+                                 : st.arena.take<uint16_t>((size_t) st.dcap.back() * bd.n_kv * bd.head_dim);
+            };
+            st.dk.push_back(ring());
+            st.dv.push_back(ring());
+            if (!st.dk.back() || !st.dv.back()) {
+                if (err.empty()) err = m.o.arch + ": the drafter's context does not fit the session's arena";
+                return false;
+            }
         }
         st.dacc = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.dids = st.arena.take<int32_t>(kWindow);

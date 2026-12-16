@@ -385,10 +385,10 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
 
-uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
+uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd, bool cells_apart) {
     if (!bd.present) return 0;
     uint64_t rings = 0;
-    for (size_t l = 0; l < bd.layers.size(); ++l) rings += 2 * (uint64_t) bd.ring_cells(l) * bd.n_kv * bd.head_dim * 2;
+    for (size_t l = 0; l < bd.layers.size() && !cells_apart; ++l) rings += 2 * bd.ring_cells(l) * bd.ring_row_bytes();
     return rings + (uint64_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
 }
 
@@ -671,7 +671,8 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) {
-    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
+    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0) +
+           (m.o.drafter == Drafter::Block && m.w.dflash.whole_context(m.o.max_context) ? m.w.dflash.position_bytes() : 0);
 }
 uint64_t pool_spare(const Model& m, uint64_t reserve) {
     return reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));

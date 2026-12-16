@@ -139,6 +139,13 @@ struct BlockDrafter {
     int layer_window(size_t l) const { return layers[l].window > 0 ? layers[l].window : window; }
     /// Cells layer l's context ring holds: its window's and a block's.
     int64_t ring_cells(size_t l) const { return (int64_t) layer_window(l) + 256; }
+    /// Every layer attends the whole context of `max_context` cells (clamp_windows): cell p of a ring is position p, so
+    /// the rings are per-position caches as the model's own (backed, parked and restored by position).
+    bool whole_context(int64_t max_context) const { return present && narrowest_window() >= max_context; }
+    /// One cell of one ring (a layer's K or V), in bytes.
+    uint64_t ring_row_bytes() const { return (uint64_t) n_kv * head_dim * 2; }
+    /// One position's cells across the rings.
+    uint64_t position_bytes() const { return 2 * layers.size() * ring_row_bytes(); }
     int64_t widest_ring() const {
         int64_t w = (int64_t) window + 256;
         for (size_t l = 0; l < layers.size(); ++l) w = std::max(w, ring_cells(l));
@@ -372,8 +379,10 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
-/// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
-uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
+/// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one. `cells_apart`:
+/// without the rings of a drafter that attends the whole context (BlockDrafter::whole_context), which the KV pool backs
+/// as the conversation grows.
+uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd, bool cells_apart = false);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
