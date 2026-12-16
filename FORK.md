@@ -1,6 +1,6 @@
 # basalt-small
 
-A fork of [Basalt](https://github.com/jesdga95/basalt) that adds four model families Basalt doesn't run. It is an
+A fork of [Basalt](https://github.com/jesdga95/basalt) that adds five model families Basalt doesn't run. It is an
 experiment, not part of Basalt and not supported by its maintainers. Basalt's own models are unchanged.
 
 | Model | What it is | Pack we use | Decode on an RTX 5070 Ti | Guide |
@@ -9,6 +9,7 @@ experiment, not part of Basalt and not supported by its maintainers. Basalt's ow
 | [LFM3 family](#lfm3-family) | LiquidAI's 2B models: VL-2B (images, video), 1.7B, Omni-2B, Audio-2B | Q8_0, 2.3 to 2.6 GiB | 335 tok/s | [guide](docs/models/lfm3-vl.md) |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | mixture of experts, 2.5B active, text | NVFP4 experts + DSpark, 9.3 GiB | 363 to 895 tok/s | [guide](docs/models/minicpm5.md) |
 | [Nanbeige 4.3 3B](#nanbeige-43) | dense 3B, all 22 layers run twice, text | Nanbeige's Q6_K + DFlash 2, 4.9 GiB | 148 to 600 tok/s | [guide](docs/models/nanbeige.md) |
+| [Ling-3.0-tiny](#ling-30-tiny) | mixture of experts over recurrent (KDA) and latent attention layers, text | NVFP4 experts, 4.8 GiB | 342 to 370 tok/s (no drafter) | [guide](docs/models/ling3.md) |
 
 Decode ranges are the chat-to-structured-output spread with each model's drafter (`basalt-bench`, 300 W). Everything
 was built and run on Linux with CUDA 13.4, on an RTX 5070 Ti and an RTX 5060 Ti.
@@ -162,6 +163,36 @@ Sizes include the 0.94 GiB drafter. RTX 5070 Ti at 300 W; KLD is the 20-chunk Wi
   tokens a block. It needed only converter changes: all its layers attend the whole context and its config leaves
   `is_causal` out. Greedy output with it matches decoding without it, and batched sessions match a session alone.
 
+## Ling-3.0-tiny
+
+```sh
+hf download inclusionAI/Ling-3.0-tiny --revision 9a98e35f --local-dir models/Ling-3.0-tiny
+python3 tools/convert/convert.py --checkpoint models/Ling-3.0-tiny --name "Ling-3.0-tiny NVFP4" \
+    --out models/Ling-3.0-tiny-NVFP4.basalt
+bin/basalt serve models/Ling-3.0-tiny-NVFP4.basalt
+```
+
+The pack is 4.8 GiB; the conversion takes about 18 minutes on Linux.
+
+| | Prompt 4k | Prompt 16k | Decode conv / struct / prose |
+| --- | ---: | ---: | ---: |
+| this pack | 16,385 | 10,112 | 369 / 342 / 370 |
+| llama.cpp Q8_0 | | | 228 to 239 |
+
+RTX 5070 Ti, 300 W. On the same 6,153-token prompt llama.cpp's Q8_0 reads 7.6k t/s and this pack 14.1k. No KLD against
+BF16 yet. Numbers: [model guide](docs/models/ling3.md#measurements).
+
+### Notes
+
+- inclusionAI's hybrid mixture of experts, text only: 18 of its 24 layers are Kimi delta attention, which keeps a
+  small state and no cache, and 6 are latent attention, so a long context costs little memory. The whole 131,072-token
+  context fits one 16 GB card.
+- The routed experts are NVFP4, everything else Q8_0. It has its own adapter on the dense stack.
+- Not done yet: several conversations at once, experts in RAM or on a second card (wired, never run), a drafter, and
+  the quality gate. Deep prompts slow down with the square of their length (2.6k t/s at 64k tokens).
+- Prompt speed was first half of llama.cpp's. The time was in the latent attention, which read a prompt with the
+  one-row decode kernels; it now uses the tensor-core kernel Hy4 already had, and one batched product for all heads.
+
 ## Adding a model
 
 Upstream's docs stay as they are; this file is written for a person. A new model's section here follows the others:
@@ -216,6 +247,14 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   stack repeats the whole layer stack with the output norm between passes; the qwen35 loader accepts Q4_K, Q5_K and
   Q6_K projections (run on MMQ, as Q8_0); the converter's `Drafter` accepts a DFlash 2 drafter of only full-attention
   layers; `--graft-gguf` copies a Nanbeige GGUF's blocks into a pack. Each is off for the models above.
+- For Ling (`src/models/ling3`, `serve/models/ling3.py`, `tools/convert/checkpoint_ling3.py`): the dense stack gains two
+  mixer kinds, KDA (GLM's KDA kernels, shared in place) and latent attention (`kernels/mla_latent`), grouped routing,
+  1,536-wide expert tiles and a Q8_0 dense FFN pair. Hy4's tensor-core latent attention moved to
+  `include/basalt/kernels/mla_mma.cuh` so both models launch the same kernel, and its head-major row map to
+  `prefill::mmq::head_major`. The qwen35 loader zeroes the few bytes the prompt products read past a matrix whose rows
+  are not whole 256 values (no existing pack has one). Other packs' greedy ids are the same as before it (11 packs
+  against the production image; Hy4's hybrid pack, with experts in RAM and on the SSD, differs run to run on either
+  build).
 
 ## Keeping up with Basalt
 
@@ -231,4 +270,5 @@ production image. Upstream commits are not cherry-picked, and upstream is not me
 Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova); the implementation follows the checkpoint's
 own remote code. LiquidAI's LFM3 models are under the LFM Open License v1.0. MiniCPM5-15B-A2.5B and its DSpark drafter
 are Apache-2.0 (openbmb); the port follows transformers' `minicpm5_moe` and llama.cpp's DSpark (MIT). Nanbeige 4.3,
-its GGUF quants and its DFlash 2 drafter are Apache-2.0 (Nanbeige).
+its GGUF quants and its DFlash 2 drafter are Apache-2.0 (Nanbeige). Ling-3.0-tiny is MIT (inclusionAI); the port follows the checkpoint's own
+remote code and llama.cpp's `bailingmoe3` (MIT).
