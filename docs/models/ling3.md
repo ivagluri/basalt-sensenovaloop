@@ -3,8 +3,8 @@
 inclusionAI's hybrid mixture-of-experts language model (`bailing_hybrid`; the pack's architecture is `ling3`), on the
 shared dense stack: 24 layers, 18 of them Kimi delta attention (a recurrent state, no cache) and 6 latent attention,
 text only. It runs with the same command as any model: `basalt serve PACK`. The pack is 4.8 GiB and fits one card whole
-at the model's full 131,072-token context. One conversation at a time for now, and no drafter. There is no published
-pack.
+at the model's full 131,072-token context, serves up to 64 conversations at once, and drafts with inclusionAI's UBTree
+drafter when the pack carries it. There is no published pack.
 
 ## Pack
 
@@ -22,6 +22,19 @@ python3 tools/convert/convert.py --checkpoint Ling-3.0-tiny --name "Ling-3.0-tin
   transposed, so a query goes straight into the latent) and `attn_v_b` `[head][v][512]`.
 - Size: 4.82 GiB, 457 tensors. On Linux the conversion took 18 minutes.
 
+With the drafter ([inclusionAI/Ling-3.0-tiny-UBTree](https://huggingface.co/inclusionAI/Ling-3.0-tiny-UBTree), revision
+`b66e47ee`):
+
+```sh
+python3 tools/convert/convert.py --checkpoint Ling-3.0-tiny --drafter Ling-3.0-tiny-UBTree \
+    --name "Ling-3.0-tiny NVFP4 UBTree" --out Ling-3.0-tiny-NVFP4-UBTree.basalt
+```
+
+- The drafter goes in as `dflash.*` tensors, as Qwen3.8's UBTree does: its five layers Q8_0, the selector's tables
+  BF16, its two token tables made from the checkpoint's BF16 word embeddings. A drafter trained for another model
+  (`Qwen3UBTreeModel`) is refused.
+- Size: 5.15 GiB.
+
 ## Architecture
 
 - Hidden 1,536, 16 heads, vocabulary 157,184 (untied head), RMS norms with epsilon 1e-6.
@@ -38,6 +51,26 @@ python3 tools/convert/convert.py --checkpoint Ling-3.0-tiny --name "Ling-3.0-tin
   markers, read by GLM's parser (`serve/models/ling3.py`). The server's prompts equal the release tokenizer's own on
   the cases in `serve/tests/fixtures/ling3_golden.json`.
 
+## Drafting
+
+UBTree is a block drafter of five full-attention layers that read the target's layers 4, 8, 12, 16 and 22: a block of
+16 positions with 64 candidates each, from which a selector builds a tree of the likeliest continuations. The target
+verifies the tree in one window and keeps the longest path it agrees with. On the dense stack it is the block drafter
+Qwen3.8's UBTree uses; what Ling adds is a tree through its two mixers:
+
+- KDA keeps a state per head and not a row per position, so a node that does not follow its parent directly reloads
+  the parent's state after its row, which the scan saves for every node with such a child (1 MiB a row, in the window's
+  scratch). Its convolution reads a node's ancestors, then the history.
+- Latent attention reads, for a node, the cells before the window and its ancestors' cells in path order, so a node's
+  output has the bits of a chain's row at its depth.
+- The tree forms live in the batch kernels alone: a lone window of two rows or more runs as a batch window of one
+  conversation.
+
+`--spec N` sets the tree's nodes a window: 8 by default with the drafter in the pack, 16 at most, 0 turns drafting off.
+Drafting writes the same greedy tokens as decoding without it (256 tokens on three prompts, at 16 nodes), and the kernel
+tests hold every node of a tree to the bits of its own chain (`kda_scan_parity`, `mla_latent_parity`). A slot's own
+buffers are 454 MiB with the drafter (124 MiB without): the drafter's keys and values of the whole context.
+
 ## Measurements
 
 RTX 5070 Ti at 300 W, Linux, CUDA 13.4, `basalt-bench` with the fixtures in `data/bench/ling3` (the bench's user turns
@@ -47,12 +80,18 @@ the same card over inclusionAI's GGUFs (`-c 8192`, `/completion`).
 | t/s | prompt 4k | prompt 16k | prompt 32k | prompt 64k | decode conv | struct | prose |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | this pack | 16,385 | 10,112 | 5,869 | 2,578 | 369 | 342 | 370 |
+| with UBTree, 8 nodes (default) | | 9,321 | | | 641 to 759 | 1,226 | 531 to 610 |
+| with UBTree, `--spec 16` | | | | | 556 to 766 | 1,767 | 436 to 444 |
 | llama.cpp Q8_0 | | | | | 228 to 239 | | |
 | llama.cpp Q4_K_M | | | | | 218 to 236 | | |
 
 The same two prompts on both engines (1,800 and 6,153 tokens): this pack reads them at 13.0k and 14.1k t/s, llama.cpp
 at 12.3k and 7.6k (Q8_0) or 11.1k (Q4_K_M).
 
+- UBTree's acceptance at 8 nodes is 46%, 98% and 33% of the drafts on conv, struct and prose, at 16 nodes 30%, 93% and
+  17%. The conv and prose runs write different text each time (their token counts differ, without the drafter too), so
+  their rates spread; struct repeats within 0.3%. The drafter's pack with `--spec 0` decodes at the plain pack's rates
+  (370, 345, 371), and reads a prompt 8% slower: the drafter's keys and values are computed for every row.
 - A deep prompt is bound by the latent attention, whose cost grows with the square of the length: 2.6k t/s at 65,536
   tokens. llama.cpp was not measured at those depths.
 - A prompt at the bench's 131,072 depth cannot be run: with its margin the bench asks for more cells than the model's
@@ -90,6 +129,20 @@ every slot's tokens equal its run alone (`tools/batch_identity.py`):
 - `--diag-batch-check` passes (224 windows of 4 sessions, and a 10,243-token prompt read beside their rounds). A
   session keeps a batch window's rows of its own until its commit, 32 MiB a slot (a slot's own buffers are 124 MiB).
 
+With the drafter, 512 tokens each, the same run (`--spec 0` beside it, on the drafter's pack):
+
+| slots | 1 | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tok/s together, UBTree (8 nodes) | 663 | 985 | 955 | 1,213 | 1,353 |
+| tok/s together, `--spec 0` | 354 | 626 | 962 | 1,370 | 1,765 |
+
+- Drafting pays for one or two conversations; from four on `--spec 0` is faster, by 30% at 16. Every row of a window
+  moves a KDA state for each head, so a draft row costs what another conversation's row does. The engine does not turn
+  drafting off by itself there.
+- Every slot's tokens equal its run alone at 8 and at 16 nodes, and the batch and mixed-step checks pass with the
+  drafter (224 and 40 windows).
+- One slot's 354 without drafts is 371 in other runs of the same command; the cause of the spread was not looked for.
+
 Experts off the card (`--expert-cache N` holds N of the 2,944 experts on the card; the rest are computed from RAM by
 the CPU pool, or by a second card with `--gpu 0,1 --gpu-mode peer`), same card and bench, two runs each (the second
 card's row: one run):
@@ -116,5 +169,8 @@ card's row: one run):
 
 - The smallest card: how little VRAM the model starts with, and the speed there.
 - A per-layer profile of a many-slot step (the estimate above is not measured).
-- Prompts of 32k and 128k against a reference; the UBTree drafter.
+- Prompts of 32k and 128k against a reference.
+- Drafting with four conversations or more: slower than without, and still on. Not looked into: fewer draft rows a
+  slot there, or none.
+- The drafter's memory: 330 MiB a slot for its keys and values at the full context.
 - For a short prompt the KDA layers are now the largest share of the time.

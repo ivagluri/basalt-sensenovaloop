@@ -47,7 +47,11 @@ bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_hea
 /// k (segs[k], device memory) runs its n rows, rows row0 .. row0 + n - 1 of `fronts` and `out`, from its state at
 /// `gdn + state_off` floats. A one-row segment's state after the row is written back in place (the row is kept); a
 /// longer segment's state is left as it was (its commit replays the kept rows). False, with nothing launched, as kda_scan.
+/// A segment with a tree (SegRow::tree_parent: its row t is a node whose parent is an earlier row, the root's -1) runs
+/// each node from the state after its parent, so a node's read is the bits of the chain from the root down to it. `snap`
+/// ([the call's rows][n_heads][dv][dk], scratch) holds the states the branches start from; without it a tree is refused
+/// (its rows run as a chain).
 bool kda_scan_segs(const SegRow* segs, int n_segs, size_t state_off, const float* fronts, float* out, int n_heads, int dk,
-                   int dv, cudaStream_t stream);
+                   int dv, cudaStream_t stream, float* snap = nullptr);
 
 }  // namespace basalt::kernels

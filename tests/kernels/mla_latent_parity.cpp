@@ -344,6 +344,83 @@ void run_segs(int heads, uint64_t seed) {
 
 }  // namespace
 
+// A draft tree as a batch window's segment (its cells from `P`, so 60 puts the window across two chunks): each node
+// attends the cells before the window and its ancestors' alone, the bits of the last row of its own chain laid out
+// after them.
+void run_tree(int heads, int P, uint64_t seed) {
+    constexpr int qr = 256, N = 7;
+    constexpr float eps = 1e-6f, theta = 6e6f, scale = 0.0722f;
+    const int ld = qr + kRow;
+    const int parent[N] = {-1, 0, 0, 1, 1, 2, 4};
+    int depth[N];
+    std::vector<uint32_t> mask(N);
+    for (int t = 0; t < N; ++t) {
+        depth[t] = t ? depth[parent[t]] + 1 : 0;
+        mask[(size_t) t] = (t ? mask[(size_t) parent[t]] : 0u) | (1u << t);
+    }
+    Rng r{seed};
+    std::vector<float> q_norm(qr), kv_norm(kLatent), x((size_t) (P + N) * ld), q((size_t) N * heads * kRow);
+    for (float& a : q_norm) a = 1.0f + 0.3f * r.next();
+    for (float& a : kv_norm) a = 1.0f + 0.3f * r.next();
+    for (float& a : x) a = r.next();
+    for (float& a : q) a = r.next();
+    std::vector<int32_t> pos((size_t) (P + N) * 3, 0);
+    for (int c = 0; c < P; ++c) pos[(size_t) c * 3] = c;
+    for (int t = 0; t < N; ++t) pos[(size_t) (P + t) * 3] = P + depth[t];   // a node's position is its depth's
+    float *d_qn = dev(q_norm), *d_kvn = dev(kv_norm), *d_x = dev(x), *d_q = dev(q);
+    int32_t* d_pos = dev(pos);
+    const std::vector<int32_t> first0 = {0, 0}, firstP = {P, 0}, row0 = {0, N};
+    int32_t *d_f0 = dev(first0), *d_fp = dev(firstP), *d_row0 = dev(row0);
+    uint32_t* d_mask = dev(mask);
+    float *d_qa = nullptr, *d_olat = nullptr, *d_o1 = nullptr, *d_work = nullptr, *d_x1 = nullptr, *d_q1 = nullptr;
+    uint16_t *tree = nullptr, *chain = nullptr;
+    cudaMalloc(&d_qa, (size_t) (P + N) * qr * sizeof(float));
+    cudaMalloc(&d_olat, (size_t) N * heads * kLatent * sizeof(float));
+    cudaMalloc(&d_o1, (size_t) N * heads * kLatent * sizeof(float));
+    cudaMalloc(&d_work, mla::attend_scratch_floats(heads, 4096) * sizeof(float));
+    cudaMalloc(&d_x1, (size_t) N * ld * sizeof(float));
+    cudaMalloc(&d_q1, (size_t) N * heads * kRow * sizeof(float));
+    for (uint16_t** c : {&tree, &chain}) {
+        cudaMalloc(c, (size_t) (P + N) * kRow * 2);
+        cudaMemset(*c, 0, (size_t) (P + N) * kRow * 2);
+        mla::prep(d_x, ld, P, qr, d_qn, d_kvn, eps, d_pos, d_f0, theta, d_qa, *c, 0);
+    }
+    const std::vector<uint64_t> caches = {(uint64_t) (uintptr_t) tree}, masks = {(uint64_t) (uintptr_t) d_mask};
+    uint64_t *d_caches = dev(caches), *d_masks = dev(masks);
+    const mla::Segs sg{d_row0, d_fp, d_caches, 8, 1, reinterpret_cast<const uint32_t* const*>(d_masks)};
+    mla::prep(d_x + (size_t) P * ld, ld, N, qr, d_qn, d_kvn, eps, d_pos + (size_t) P * 3, nullptr, theta, d_qa, nullptr, 0, 0, sg);
+    mla::attend(d_q, nullptr, nullptr, N, heads, 4096, scale, d_work, d_olat, 0, 0, sg);
+    cudaDeviceSynchronize();
+    const std::vector<float> o = host(d_olat, (size_t) N * heads * kLatent);
+    bool same_bits = true;
+    for (int node = 0; node < N; ++node) {
+        int path[N], len = 0;
+        for (int u = node; u >= 0; u = parent[u]) path[len++] = u;
+        for (int i = 0; i < len; ++i) {   // the chain's rows and queries, the root first
+            const size_t src = (size_t) path[len - 1 - i];
+            cudaMemcpy(d_x1 + (size_t) i * ld, d_x + (size_t) (P + src) * ld, (size_t) ld * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(d_q1 + (size_t) i * heads * kRow, d_q + src * heads * kRow, (size_t) heads * kRow * sizeof(float),
+                       cudaMemcpyDeviceToDevice);
+        }
+        std::vector<int32_t> p1((size_t) len * 3, 0);
+        for (int i = 0; i < len; ++i) p1[(size_t) i * 3] = P + i;
+        int32_t* d_p1 = dev(p1);
+        mla::prep(d_x1, ld, len, qr, d_qn, d_kvn, eps, d_p1, d_fp, theta, d_qa, chain, 0);
+        mla::attend(d_q1, chain, d_fp, len, heads, 4096, scale, d_work, d_o1, 0);
+        cudaDeviceSynchronize();
+        const std::vector<float> o1 = host(d_o1 + (size_t) (len - 1) * heads * kLatent, (size_t) heads * kLatent);
+        same_bits = same_bits && std::memcmp(o1.data(), &o[(size_t) node * heads * kLatent], o1.size() * sizeof(float)) == 0;
+        cudaFree(d_p1);
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "tree from cell %d: each node's attention row is its chain's last row's", P);
+    check(same_bits, what);
+    for (void* p : {(void*) d_qn, (void*) d_kvn, (void*) d_x, (void*) d_q, (void*) d_pos, (void*) d_f0, (void*) d_fp, (void*) d_row0,
+                    (void*) d_mask, (void*) d_qa, (void*) d_olat, (void*) d_o1, (void*) d_work, (void*) d_x1, (void*) d_q1, (void*) tree,
+                    (void*) chain, (void*) d_caches, (void*) d_masks})
+        cudaFree(p);
+}
+
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
@@ -369,6 +446,7 @@ int main() {
                                                     : "8 heads: attend's bits do not depend on max_cells");
     }
     for (int heads : {16, 8}) run_segs(heads, seed++);
+    for (int first : {70, 60}) run_tree(16, first, seed++);
     if (g_failures) {
         std::printf("MLA LATENT PARITY: %d FAILURES\n", g_failures);
         return 1;

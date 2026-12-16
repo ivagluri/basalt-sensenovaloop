@@ -9,7 +9,7 @@ experiment, not part of Basalt and not supported by its maintainers. Basalt's ow
 | [LFM3 family](#lfm3-family) | LiquidAI's 2B models: VL-2B (images, video), 1.7B, Omni-2B, Audio-2B | Q8_0, 2.3 to 2.6 GiB | 335 tok/s | [guide](docs/models/lfm3-vl.md) |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | mixture of experts, 2.5B active, text | NVFP4 experts + DSpark, 9.3 GiB | 363 to 895 tok/s | [guide](docs/models/minicpm5.md) |
 | [Nanbeige 4.3 3B](#nanbeige-43) | dense 3B, all 22 layers run twice, text | Nanbeige's Q6_K + DFlash 2, 4.9 GiB | 148 to 600 tok/s | [guide](docs/models/nanbeige.md) |
-| [Ling-3.0-tiny](#ling-30-tiny) | mixture of experts over recurrent (KDA) and latent attention layers, text | NVFP4 experts, 4.8 GiB | 342 to 370 tok/s (no drafter) | [guide](docs/models/ling3.md) |
+| [Ling-3.0-tiny](#ling-30-tiny) | mixture of experts over recurrent (KDA) and latent attention layers, text | NVFP4 experts, 4.8 GiB | 342 to 370 tok/s, 530 to 1,226 with its UBTree drafter | [guide](docs/models/ling3.md) |
 
 Decode ranges are the chat-to-structured-output spread with each model's drafter (`basalt-bench`, 300 W). Everything
 was built and run on Linux with CUDA 13.4, on an RTX 5070 Ti and an RTX 5060 Ti.
@@ -167,16 +167,19 @@ Sizes include the 0.94 GiB drafter. RTX 5070 Ti at 300 W; KLD is the 20-chunk Wi
 
 ```sh
 hf download inclusionAI/Ling-3.0-tiny --revision 9a98e35f --local-dir models/Ling-3.0-tiny
-python3 tools/convert/convert.py --checkpoint models/Ling-3.0-tiny --name "Ling-3.0-tiny NVFP4" \
-    --out models/Ling-3.0-tiny-NVFP4.basalt
-bin/basalt serve models/Ling-3.0-tiny-NVFP4.basalt
+hf download inclusionAI/Ling-3.0-tiny-UBTree --revision b66e47ee --local-dir models/Ling-3.0-tiny-UBTree
+python3 tools/convert/convert.py --checkpoint models/Ling-3.0-tiny --drafter models/Ling-3.0-tiny-UBTree \
+    --name "Ling-3.0-tiny NVFP4 UBTree" --out models/Ling-3.0-tiny-NVFP4-UBTree.basalt
+bin/basalt serve models/Ling-3.0-tiny-NVFP4-UBTree.basalt
 ```
 
-The pack is 4.8 GiB; the conversion takes about 18 minutes on Linux.
+The pack is 5.15 GiB (4.8 without `--drafter`); the conversion takes about 18 minutes on Linux. `--spec 0` turns
+drafting off, which is faster from four conversations at once.
 
 | | Prompt 4k | Prompt 16k | Decode conv / struct / prose |
 | --- | ---: | ---: | ---: |
-| this pack | 16,385 | 10,112 | 369 / 342 / 370 |
+| this pack, no drafter | 16,385 | 10,112 | 369 / 342 / 370 |
+| with UBTree | | 9,321 | 641 to 759 / 1,226 / 531 to 610 |
 | llama.cpp Q8_0 | | | 228 to 239 |
 
 RTX 5070 Ti, 300 W. On the same 6,153-token prompt llama.cpp's Q8_0 reads 7.6k t/s and this pack 14.1k. Against the
@@ -256,6 +259,13 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   are not whole 256 values (no existing pack has one). Other packs' greedy ids are the same as before it (11 packs
   against the production image; Hy4's hybrid pack, with experts in RAM and on the SSD, differs run to run on either
   build).
+- For Ling's UBTree drafter: the block drafter's tree runs through KDA and latent attention (the batch kernels read a
+  segment's tree; a lone window of two rows or more on such a model runs as a one-segment batch window), the converter's
+  `Drafter` takes the model's embedding name and UBTree class from its plan, and a model with no attention layers gets
+  the drafter's prompt scratch. One change reaches every UBTree pack: a batch window now runs a draft as a tree only
+  where its rows branch, as a lone window does. Before, a draft the session had turned into a chain (a tree that was
+  nearly one path) still ran with the tree's masks in a batch window. LFM3, MiniCPM5, Nanbeige and SenseNova write the
+  same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run.
 
 ## Keeping up with Basalt
 

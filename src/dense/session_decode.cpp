@@ -2,7 +2,68 @@
 // calls on a window's rows.
 #include "session_internal.hpp"
 
+#include "basalt/kernels/mla_latent.hpp"
+
 namespace basalt::dense {
+
+// An accepted tree path's rows moved to the window's first rows (path.idx[k] -> k), so the commit keeps them as a causal
+// window's: the drafter's features, the recurrent layers' rows until their commit, the attention layers' cells from `pos`.
+void Session::compact_tree(const kernels::TreePath& tp, int64_t pos, cudaStream_t s) {
+    const int H = g_.n_embd, C = g_.conv_channels(), HV = g_.gdn_v_heads;
+    WindowScratch& b = m_.ws;
+    kernels::KvCompactPlan plan{};
+    auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
+        if (ptr != nullptr && plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
+            const int idx = plan.n_planes++;
+            plan.ptr[idx] = (uint8_t*) ptr;
+            plan.stride[idx] = st_b;
+            plan.bytes[idx] = (uint32_t) nb;
+        }
+    };
+    if (g_.kda_layers() > 0) {   // KDA: a tree window is a batch window's segment, its rows in the session's own store
+        const size_t ff = kda_front_floats(g_), pf = kda_pend_floats(g_);
+        add_plane(st_.dacc, (size_t) H * 4, (size_t) H * 4);
+        for (int gi = 0; gi < m_.n_gdn && st_.kda_pend != nullptr; ++gi) {
+            float* own = st_.kda_pend + (size_t) gi * kWindow * pf;
+            add_plane(own, ff * 4, ff * 4);
+            add_plane(own + (size_t) kWindow * ff, (size_t) C * 4, (size_t) C * 4);
+        }
+        kernels::compact_tree_kv(plan, 0, tp, s);
+        plan = {};
+    } else {
+        const size_t r0c = (size_t) st_.rec_row * C, r0v = (size_t) st_.rec_row * HV;
+        kernels::compact_tree_rec(st_.dacc, H, b.rec_h + r0c, b.rec_qkv + r0c, b.rec_gate + r0v, b.rec_beta + r0v, m_.n_gdn, m_.rows,
+                                  C, HV, tp, s);
+    }
+    const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
+    for (int ai = 0; ai < m_.n_attn; ++ai) {
+        if (g_.mla_layers() > 0) {   // latent attention: one FP16 cell a position
+            const size_t cell = (size_t) kernels::mla::kRow * 2, cs = (size_t) st_.kq[(size_t) ai].cs;
+            add_plane(st_.kc[(size_t) ai], cs ? cs : cell, cell);
+        } else if (m_.o.kv_quantized()) {
+            const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
+            const size_t cs = q8.cs;
+            if (q8.k8v5) {
+                const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
+                add_plane(q8.k, cs ? cs : kb, kb);
+                add_plane(q8.v, cs ? cs : vb, vb);
+            } else {
+                const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
+                const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
+                add_plane(q8.k, cs ? cs : cb, cb);
+                add_plane(q8.v, cs ? cs : cb, cb);
+                add_plane(q8.ks, cs ? cs : sb, sb);
+                add_plane(q8.vs, cs ? cs : sb, sb);
+            }
+        } else {
+            const size_t rb = (size_t) kv_row * 2;
+            const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
+            add_plane(st_.kc[(size_t) ai], st_b, rb);
+            add_plane(st_.vc[(size_t) ai], st_b, rb);
+        }
+    }
+    kernels::compact_tree_kv(plan, pos, tp, s);
+}
 
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
@@ -60,7 +121,22 @@ Result Session::decode_window(const model::DecodeRequest& r) {
             return fail(m_.o.arch + ": copying the diagnostic tree failed");
     }
     // A tree whose every node extends its predecessor is the ordinary causal window.
-    if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
+    const kernels::DraftTree* tree = branch_tree || check_tree ? st_.dtree : nullptr;
+    if (T >= 2 && (g_.kda_layers() > 0 || g_.mla_layers() > 0)) {
+        // KDA and latent attention run a window of several rows in their batch forms, a batch window of this one segment:
+        // those read a draft tree, and their rows are a one-row window's bits whatever the window's length (a lone
+        // window of more than kernels::mla::kWindowRows rows would attend on the tensor cores, as a prompt's chunk)
+        const BatchSeg seg{&st_, T, r.pos, tree};
+        if (!forward_batch(m_, &seg, 1, r.tokens, pos3, err)) return fail(err);
+        const WindowScratch& b = m_.ws;
+        const size_t H = (size_t) g_.n_embd;
+        if (m_.o.drafter == Drafter::Block)
+            cudaMemcpyAsync(st_.dacc, b.dacc, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, st_.stream);
+        if (st_.hid) cudaMemcpyAsync(st_.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, st_.stream);
+        cudaMemcpyAsync(st_.logits, b.hl, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, st_.stream);
+    } else if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, tree)) {
+        return fail(err);
+    }
     draw(T);
     const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
                            sampling_.draw_drafts && st_.dtree_out != nullptr;
@@ -106,47 +182,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         bool need_compact = false;
         for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
         if (need_compact) {
-            const cudaStream_t s = st_.stream;
-            const int H = g_.n_embd, C = g_.conv_channels(), HV = g_.gdn_v_heads;
-            WindowScratch& b = m_.ws;
             kernels::TreePath tp{};
             tp.len = L;
             for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
-            kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, m_.rows, C, HV, tp, s);
-            const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
-            kernels::KvCompactPlan plan{};
-            auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
-                if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
-                    const int idx = plan.n_planes++;
-                    plan.ptr[idx] = (uint8_t*) ptr;
-                    plan.stride[idx] = st_b;
-                    plan.bytes[idx] = (uint32_t) nb;
-                }
-            };
-            for (int ai = 0; ai < m_.n_attn; ++ai) {
-                if (m_.o.kv_quantized()) {
-                    const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
-                    const size_t cs = q8.cs;
-                    if (q8.k8v5) {
-                        const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                        add_plane(q8.k, cs ? cs : kb, kb);
-                        add_plane(q8.v, cs ? cs : vb, vb);
-                    } else {
-                        const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
-                        const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                        add_plane(q8.k, cs ? cs : cb, cb);
-                        add_plane(q8.v, cs ? cs : cb, cb);
-                        add_plane(q8.ks, cs ? cs : sb, sb);
-                        add_plane(q8.vs, cs ? cs : sb, sb);
-                    }
-                } else {
-                    const size_t rb = (size_t) kv_row * 2;
-                    const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                    add_plane(st_.kc[(size_t) ai], st_b, rb);
-                    add_plane(st_.vc[(size_t) ai], st_b, rb);
-                }
-            }
-            kernels::compact_tree_kv(plan, r.pos, tp, s);
+            compact_tree(tp, r.pos, st_.stream);
         }
         pend_pos_ = r.pos;
         pend_T_ = L;
@@ -208,8 +247,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 BatchSeg Session::seg_of(const model::BatchView& v, int i) {
     Session& se = *static_cast<Session*>(v.ss[i]);
-    return {&se.st_, v.w.segs[(size_t) i].rows, v.w.segs[(size_t) i].pos0,
-            se.batch_use_tree_ ? se.st_.dtree : nullptr};
+    // the device's tree only where these rows branch: a draft that draft_end made a chain is one in h_dtree_ alone
+    bool branch = false;
+    for (int t = 1; se.batch_use_tree_ && t < v.w.segs[(size_t) i].rows; ++t) branch = branch || se.h_dtree_.parent[t] != t - 1;
+    return {&se.st_, v.w.segs[(size_t) i].rows, v.w.segs[(size_t) i].pos0, branch ? se.st_.dtree : nullptr};
 }
 
 // every row's token and rope position (its session's offset), the drafter's window tokens
@@ -303,48 +344,10 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         bool need_compact = false;
         for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
         if (need_compact) {
-            const int H = g_.n_embd, C = g_.conv_channels(), HV = g_.gdn_v_heads;
-            WindowScratch& b = m_.ws;
             kernels::TreePath tp{};
             tp.len = L;
             for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
-            const size_t r0c = (size_t) st_.rec_row * C, r0v = (size_t) st_.rec_row * HV;
-            kernels::compact_tree_rec(st_.dacc, H, b.rec_h + r0c, b.rec_qkv + r0c, b.rec_gate + r0v,
-                                      b.rec_beta + r0v, m_.n_gdn, m_.rows, C, HV, tp, v.stream);
-            const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
-            kernels::KvCompactPlan plan{};
-            auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
-                if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
-                    const int idx = plan.n_planes++;
-                    plan.ptr[idx] = (uint8_t*) ptr;
-                    plan.stride[idx] = st_b;
-                    plan.bytes[idx] = (uint32_t) nb;
-                }
-            };
-            for (int ai = 0; ai < m_.n_attn; ++ai) {
-                if (m_.o.kv_quantized()) {
-                    const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
-                    const size_t cs = q8.cs;
-                    if (q8.k8v5) {
-                        const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                        add_plane(q8.k, cs ? cs : kb, kb);
-                        add_plane(q8.v, cs ? cs : vb, vb);
-                    } else {
-                        const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
-                        const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                        add_plane(q8.k, cs ? cs : cb, cb);
-                        add_plane(q8.v, cs ? cs : cb, cb);
-                        add_plane(q8.ks, cs ? cs : sb, sb);
-                        add_plane(q8.vs, cs ? cs : sb, sb);
-                    }
-                } else {
-                    const size_t rb = (size_t) kv_row * 2;
-                    const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                    add_plane(st_.kc[(size_t) ai], st_b, rb);
-                    add_plane(st_.vc[(size_t) ai], st_b, rb);
-                }
-            }
-            kernels::compact_tree_kv(plan, r.pos, tp, v.stream);
+            compact_tree(tp, r.pos, v.stream);
         }
         pend_T_ = L;
         for (int k = 0; k < L; ++k) output_row_[k] = path[k];

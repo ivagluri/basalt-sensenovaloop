@@ -82,7 +82,8 @@ static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s)
 // the delta rule read each segment's history and state from the device table (b.btab->first), so the captured graph
 // serves any sessions. A one-row segment's state and history are written in place (SessionState::state_written); a
 // longer segment's stay as they were for its commit, and its fronts and raw rows go to its session's own store
-// (kda_pend, through b.btab->sdst), so a window the session sits out leaves them alone.
+// (kda_pend, through b.btab->sdst), so a window the session sits out leaves them alone. A segment with a draft tree
+// (SegRow::tree_parent) runs each node on its own path's history and state (b.kda_snap holds the branches' states).
 static inline void batch_kda(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
@@ -94,7 +95,7 @@ static inline void batch_kda(Model& m, const Layer& L, int gi, size_t gdn_floats
     kernels::bf16_rows_dot(b.xn, L.w_ab, b.kb, rows, HV, H, s);
     kernels::kda_front_segs(x, b.btab->first, S, (size_t) gi * gdn_floats + (size_t) HV * SD * SD, L.conv, b.kf, L.dt, L.ssm_a,
                             b.kb, fr, rows, HV, SD, s);
-    kernels::kda_scan_segs(b.btab->first, S, (size_t) gi * gdn_floats, fr, b.y, HV, SD, SD, s);
+    kernels::kda_scan_segs(b.btab->first, S, (size_t) gi * gdn_floats, fr, b.y, HV, SD, SD, s, b.kda_snap);
     if (max_n > 1)   // (a window of one-row segments keeps nothing; the graph's key holds the segments' most rows)
         kernels::kda_keep_segs(b.btab->first, b.btab->sdst, S, (size_t) gi * kWindow * kda_pend_floats(g), fr, x, HV, SD, s);
     kernels::kda_norm(b.y, b.z, L.gamma, b.y, rows * HV, SD, g.eps, s);
@@ -115,7 +116,8 @@ static inline int batch_mla_cells(const Model& m, const BatchSeg* segs, int S) {
 }
 
 // An MLA layer's batch window: win_mla over several sessions' rows, each row's cell and the cells it attends its own
-// session's (the segments' bounds, first cells and cache addresses from the device tables).
+// session's (the segments' bounds, first cells and cache addresses from the device tables); a draft tree's rows attend
+// their ancestors' cells of the window alone (the table's masks).
 static inline void batch_mla(Model& m, const Layer& L, int ai, int64_t cs, int S, int rows, int cells, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
@@ -123,7 +125,7 @@ static inline void batch_mla(Model& m, const Layer& L, int ai, int64_t cs, int S
     const int H = g.n_embd, qr = g.mla_q_rank, nh = g.n_head;
     const float scale = 1.0f / std::sqrt((float) (g.mla_nope + g.mla_rope));
     const kernels::mla::Segs sg{b.btab->ameta.row0, b.btab->ameta.pos0, b.attn_kv + ai,
-                                (int64_t) ((size_t) m.n_attn * sizeof(kernels::AttnSegKv)), S};
+                                (int64_t) ((size_t) m.n_attn * sizeof(kernels::AttnSegKv)), S, b.btab->ameta.tree_mask};
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.mla.qkv_a.type, H, rows, g.eps, s);
     prod(m, L.mla.qkv_a, xq, a.down, rows, s);
     kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, rows, nh, H, s);

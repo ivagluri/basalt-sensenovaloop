@@ -43,14 +43,27 @@ __device__ __forceinline__ void turn(float a, float b, int i, float pos, float t
 // row t's cache and its own cell there
 struct RowCells {
     uint8_t* cache;
-    int last;
+    int last;       // the last cell the row attends, counted along its own path (its own cell there)
+    int own;        // where its cell is in the cache
+    int first;      // its segment's first cell
+    uint32_t mask;  // a tree's: the segment's cells on the row's path (bit j: cell first + j), 0 without a tree
 };
 __device__ __forceinline__ RowCells row_cells(const Segs& sg, int t, const int32_t* first, const uint8_t* cache) {
-    if (sg.n <= 0) return {const_cast<uint8_t*>(cache), first[0] + t};
+    if (sg.n <= 0) return {const_cast<uint8_t*>(cache), first[0] + t, first[0] + t, first[0], 0u};
     int k = 0;
     while (k + 1 < sg.n && t >= sg.row0[k + 1]) ++k;
     uint8_t* c = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(sg.caches) + (size_t) k * sg.caches_stride);
-    return {c, sg.first[k] + t - sg.row0[k]};
+    const int p = t - sg.row0[k];
+    const uint32_t m = sg.tree && sg.tree[k] ? sg.tree[k][p] : 0u;
+    // a tree's node of depth d attends as the chain's row d would: its path's cells count as cells first .. first + d
+    return {c, sg.first[k] + (m ? __popc(m) - 1 : p), sg.first[k] + p, sg.first[k], m};
+}
+// the cache's cell for the row's cell `cell` (at or past its segment's first): a tree's j-th cell is its path's j-th node
+__device__ __forceinline__ int path_cell(const RowCells& rc, int cell) {
+    if (rc.mask == 0u || cell < rc.first) return cell;
+    uint32_t m = rc.mask;
+    for (int j = cell - rc.first; j > 0; --j) m &= m - 1;
+    return rc.first + __ffs((int) m) - 1;
 }
 
 __global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict__ x, int ld, int q_rank,
@@ -71,7 +84,7 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict_
     for (int i = tid; i < kLatent; i += kThreads) sl = fmaf(lat[i], lat[i], sl);
     const float ls = rsqrtf(block_sum(sl, red) / (float) kLatent + eps);
     const RowCells rc = row_cells(segs, t, first, cache);
-    __half* cell = reinterpret_cast<__half*>(rc.cache + (size_t) rc.last * cell_bytes);
+    __half* cell = reinterpret_cast<__half*>(rc.cache + (size_t) rc.own * cell_bytes);
     for (int i = tid; i < kLatent; i += kThreads) cell[i] = __float2half_rn(lat[i] * ls * kv_norm[i]);
     if (tid < kRope / 2) {
         float a, b;
@@ -170,7 +183,7 @@ __global__ void __launch_bounds__(mqa::kThreads) chunk_kernel(const float* __res
     for (int i = tid; i < HB * kRow / 4; i += mqa::kThreads) qs[i] = qg[i];
     if (tid < mqa::kChunk) {
         const int cell = c * mqa::kChunk + tid;
-        rowid[tid] = cell <= last ? cell * cell_units : -1;
+        rowid[tid] = cell <= last ? path_cell(rc, cell) * cell_units : -1;
     }
     __syncthreads();
     mqa::chunk<RowF16, RowF16, HB, kRope>(false, rc.cache, scale, qs, sc, rowid, mlp0, (size_t) n_ch * 2, o0, (size_t) n_ch * kLatent);
