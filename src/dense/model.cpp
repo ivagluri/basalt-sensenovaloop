@@ -387,10 +387,10 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
 
-uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
+uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd, bool cells_apart) {
     if (!bd.present) return 0;
     uint64_t rings = 0;
-    for (size_t l = 0; l < bd.layers.size(); ++l) rings += 2 * (uint64_t) bd.ring_cells(l) * bd.n_kv * bd.head_dim * 2;
+    for (size_t l = 0; l < bd.layers.size() && !cells_apart; ++l) rings += 2 * bd.ring_cells(l) * bd.ring_row_bytes();
     return rings + (uint64_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
 }
 
@@ -710,7 +710,9 @@ namespace {
 // with the KV pool: one position's cells across the session's caches, and the device memory the pool may take now (what is
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
-uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
+uint64_t pool_position_bytes(const Model& m) {
+    return position_bytes(m.g, m.o) + (pooled_rings(m.o, m.w.dflash) ? m.w.dflash.position_bytes() : 0);
+}
 uint64_t pool_spare(const Model& m, uint64_t reserve) {
     return reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));
 }
@@ -747,16 +749,23 @@ core::KvFloorShape kv_floor_shape(const Geometry& g, const Options& o, const Blo
     const bool head = o.layer_begin == 0, mtp = head && o.drafter == Drafter::Mtp;
     // the first session's own region (make_session: with the pool its arena is a fixed region of it) and a position's cells
     // side by side, each cache at a 16-byte offset
+    const bool rings = pooled_rings(o, bd);   // the drafter's rings: pool arrays of their own, each backed kRingLead ahead
     const uint64_t own = session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, o.layer_begin, o.layer_end) +
-                         (head && o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
+                         (head && o.drafter == Drafter::Block ? block_session_bytes(g, bd, rings) : 0);
+    std::vector<std::pair<uint64_t, int64_t>> ring_arrays;   // per ring: its bytes a cell, its cells
+    for (size_t l = 0; rings && l < bd.layers.size(); ++l)
+        ring_arrays.insert(ring_arrays.end(), 2, {bd.ring_row_bytes(), (int64_t) bd.ring_cells(l)});
     uint64_t stride = 0;
     for (const uint64_t c : pool_cells(g, o)) stride += (c + 15) & ~(uint64_t) 15;
     const int64_t ctx = o.max_context;
     core::KvFloorShape s;
     s.plan.slots = std::max(o.sessions, 1);
     s.plan.context = ctx;
-    s.plan.conv = [own, stride, ctx, gran](int64_t p) {
-        return core::kv_pages(own, gran) + core::kv_pages((uint64_t) std::min(p, ctx) * stride, gran);
+    s.plan.conv = [own, stride, ctx, gran, ring_arrays](int64_t p) {
+        uint64_t b = core::kv_pages(own, gran) + core::kv_pages((uint64_t) std::min(p, ctx) * stride, gran);
+        for (const auto& [row, cells] : ring_arrays)   // (none backed before the first position, as PooledKv)
+            if (p > 0) b += core::kv_pages((uint64_t) std::min<int64_t>(p + SessionState::kRingLead, cells) * row, gran);
+        return b;
     };
     return s;
 }

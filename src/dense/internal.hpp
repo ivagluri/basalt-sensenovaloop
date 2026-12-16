@@ -357,6 +357,7 @@ struct SessionState {
     std::vector<uint16_t*> dk, dv;
     std::vector<int64_t> dcap;
     int64_t dctx_cap = 0, dctx_from = 0;         // cells; the first position its context holds
+    static constexpr int64_t kRingLead = 256;    // a pooled ring's cells past the conversation's (BlockDrafter::ring_cells)
     float* dacc = nullptr;
     int32_t* dids = nullptr;
     float* dconf = nullptr;
@@ -492,5 +493,12 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
 /// (device ids) or next rows `emb` (device [n][n_embd]).  `pos3` (optional, [n][3]): explicit M-RoPE positions.
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,
                std::string& err, const int32_t* pos3 = nullptr);
+
+
+// A block drafter whose layers attend the whole context keeps its rings in the KV pool, cell p at position p (init_state;
+// kv_floor_shape and pool_position_bytes count them so).
+inline bool pooled_rings(const Options& o, const BlockDrafter& bd) {
+    return o.kv_pool && o.layer_begin == 0 && o.drafter == Drafter::Block && bd.whole_context(o.max_context);
+}
 
 }  // namespace basalt::dense

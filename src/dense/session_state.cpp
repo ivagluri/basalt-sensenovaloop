@@ -13,13 +13,14 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
         s.head.assign((const uint8_t*) head, (const uint8_t*) head + sizeof head);
     } else {
         if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
+        if (Result c = ctx_rows(0); !c.ok()) return c;   // (the waiting rows are of the cells as they are now)
         s.head.assign(kHeadBytes, 0);
     }
     s.regions.clear();
     if (const size_t n = (size_t) m_.n_gdn * st_.gdn_floats * 4) s.regions.push_back({st_.gdn, n});
     if (const size_t n = (size_t) m_.n_conv * st_.conv_floats * 4) s.regions.push_back({st_.conv, n});
     if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
-    if (block_)
+    if (block_ && !ring_cells())
         for (size_t l = 0; l < st_.dk.size(); ++l) {
             ring_regions(st_.dk[l], l, pos, s);
             ring_regions(st_.dv[l], l, pos, s);
@@ -124,14 +125,18 @@ std::string Session::kv_pool_line() const {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
-    const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
+    const size_t main = g_.mla_layers() > 0 ? (size_t) g_.mla_row() * 2   // an MLA cell: the latent row, no V
+                      : m_.o.kv_k8v5 ? q_row() + v_row()
                       : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
                                      : 2 * row_bytes(false);
-    return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
+    return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0) +
+                                 (ring_cells() ? st_.dk.size() * 2 * m_.w.dflash.ring_row_bytes() : 0));
 }
 
 Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
+    if (ring_cells())   // the drafter's cells of the last window's kept rows
+        if (Result r = settle(positions); !r.ok()) return r;
     if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     kv.clear();
     // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
@@ -158,9 +163,11 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
         k.heads = g_.n_kv;
         k.head_dim = g_.head_dim;
         k.page_size = 1;
-        const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-        const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-        const size_t row_one = quant ? q_row() : row_bytes(false);
+        const bool mla = !mtp && g_.mla_layers() > 0;   // a latent row a cell (FP16), and no V
+        const size_t fp_row = mla ? (size_t) g_.mla_row() * 2 : row_bytes(false);
+        const size_t rows = (size_t) positions * (quant ? q_row() : fp_row);
+        const size_t vrows = (size_t) positions * (quant ? v_row() : fp_row);
+        const size_t row_one = quant ? q_row() : fp_row;
         const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
         const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
         const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
@@ -172,10 +179,25 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
                 ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
                      down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
         } else {
-            ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
-                 down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
+            ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, fp_row) &&
+                 (mla || down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, fp_row));
         }
         if (!ok) return fail("reading the KV cells back failed");
+        kv.push_back(std::move(k));
+    }
+    cs_now = 0;   // the drafter's rings: a layer's K and V, cells end to end
+    for (size_t l = 0; ring_cells() && l < st_.dk.size(); ++l) {
+        const core::OnDevice on(st_.dev);
+        const BlockDrafter& bd = m_.w.dflash;
+        const size_t row = (size_t) bd.ring_row_bytes(), bytes = (size_t) positions * row;
+        core::ConversationKv k;
+        k.format = 1;
+        k.cells = positions;
+        k.heads = bd.n_kv;
+        k.head_dim = bd.head_dim;
+        k.page_size = 1;
+        if (!down(st_.dk[l], nullptr, bytes, k.k, bytes, row) || !down(st_.dv[l], nullptr, bytes, k.v, bytes, row))
+            return fail("reading the drafter's cells back failed");
         kv.push_back(std::move(k));
     }
     return {};
@@ -183,9 +205,11 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!join_commit() || !sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-    if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
+    const size_t n_main = kv_layers() + (drafter_ ? 1 : 0), n_rings = ring_cells() ? st_.dk.size() : 0;
+    if (kv.size() != n_main + n_rings) return fail(m_.o.arch + ": a parked conversation has other caches");
     if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
     if (Result b = kv_back(positions); !b.ok()) return b;
+    ctx_wait_ = 0;   // (rows of the conversation that held the slot)
     int64_t cs_now = 0;
     const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {
         return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
@@ -194,7 +218,7 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
                    (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
         });
     };
-    for (size_t i = 0; i < kv.size(); ++i) {
+    for (size_t i = 0; i < n_main; ++i) {
         const bool mtp = i == kv_layers();
         size_t j = i;
         const SessionState& ls = mtp ? st_ : kv_state(j);
@@ -205,9 +229,11 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
         const core::ConversationKv& k = kv[i];
         if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
             return fail(m_.o.arch + ": a parked conversation has other caches");
-        const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-        const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-        const size_t row_one = quant ? q_row() : row_bytes(false);
+        const bool mla = !mtp && g_.mla_layers() > 0;   // a latent row a cell (FP16), and no V
+        const size_t fp_row = mla ? (size_t) g_.mla_row() * 2 : row_bytes(false);
+        const size_t rows = (size_t) positions * (quant ? q_row() : fp_row);
+        const size_t vrows = (size_t) positions * (quant ? v_row() : fp_row);
+        const size_t row_one = quant ? q_row() : fp_row;
         const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
         const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
         const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
@@ -219,10 +245,20 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
                 ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
                      up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
         } else {
-            ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
-                 up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
+            ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, fp_row) &&
+                 (mla || up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, fp_row));
         }
         if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
+    }
+    cs_now = 0;
+    for (size_t l = 0; l < n_rings; ++l) {
+        const core::OnDevice on(st_.dev);
+        const BlockDrafter& bd = m_.w.dflash;
+        const core::ConversationKv& k = kv[n_main + l];
+        const size_t row = (size_t) bd.ring_row_bytes(), bytes = (size_t) positions * row;
+        if (k.format != 1 || k.heads != bd.n_kv || k.head_dim != bd.head_dim || !up(st_.dk[l], nullptr, bytes, k.k, bytes, row) ||
+            !up(st_.dv[l], nullptr, bytes, k.v, bytes, row))
+            return fail(m_.o.arch + ": a parked conversation has other caches");
     }
     pend_T_ = 0;
     committed_ = -1;

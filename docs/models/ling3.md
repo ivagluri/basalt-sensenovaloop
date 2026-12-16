@@ -78,9 +78,13 @@ Whether a window drafts is decided as it runs (`--reproducible` turns the first 
 
 Drafting writes the same greedy tokens as decoding without it (256 tokens on three prompts, at 16 nodes), and the kernel
 tests hold every node of a tree to the bits of its own chain (`kda_scan_parity`, `mla_latent_parity`). The drafter
-keeps its own keys and values for every position, 40 KiB a token, reserved per slot for the whole `--max-context`: a
-slot's own buffers are 124 MiB without drafts, 454 MiB at a context of 8,192 and 5.25 GiB at 131,072. At the full
-context that leaves room for one drafting conversation; set `--max-context` to what the conversations need.
+keeps its own keys and values for every position, 40 KiB a token beside the model's 6.8 KiB. They come from the KV pool
+as the conversation grows, like the model's cells, so a slot costs what its conversation holds whatever
+`--max-context` is: a 600-token answer to a short prompt peaked at 7,160 MiB on the card at a context of 131,072 and at
+7,092 MiB at 8,192. A conversation that leaves its slot for another takes the drafter's cells with it and brings them
+back (checked: three turns of an 11,000-token conversation, another conversation in the slot between them, the same
+text as left in place). Without the pool (`--kv-pool off`) they are reserved for the whole context, 5.1 GiB a slot at
+131,072.
 
 ## Measurements
 
@@ -168,13 +172,15 @@ drafter's pack):
 
 | slots | 1 | 2 | 4 | 8 | 16 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tok/s together, UBTree (8 nodes) | 677 | 987 | 955 | 1,266 | 1,614 |
+| tok/s together, UBTree (8 nodes) | 676 | 980 | 951 | 1,319 | 1,702 |
 | tok/s together, `--spec 0` | 354 | 626 | 962 | 1,370 | 1,765 |
 
 - Drafting pays for one or two conversations and is even at four. Every row of a window moves a KDA state for each
   head, so a draft row costs what another conversation's row does: from 8 conversations a round takes one row each.
-  What is left below `--spec 0` there (8% at 8 and 9% at 16) is the drafter's upkeep, its keys and values for every
-  row, which goes on so that drafting can resume. Drafting through 8 and 16 gave 1,213 and 1,353.
+  The drafter's context is still kept up there so that drafting can resume: each conversation's rows wait and are
+  written together once in 31 rounds (the same bits as written every round, compared cell by cell), and the features
+  they are made from are computed every round. That leaves 4% below `--spec 0`. Drafting through 8 and 16 gave 1,213
+  and 1,353.
 - Every slot's tokens equal its run alone at 8 and at 16 nodes, and the batch and mixed-step checks pass with the
   drafter (224 and 40 windows).
 - One slot's 354 without drafts is 371 in other runs of the same command; the cause of the spread was not looked for.
@@ -208,11 +214,10 @@ card's row: one run):
 
 - A per-layer profile of a many-slot step (the estimate above is not measured).
 - A reference at the full context (the CPU one needs more RAM than the machine has).
-- With 8 conversations or more the drafter's pack is 8 to 9% slower than with `--spec 0`: the drafter's context is
-  kept up without drafting.
+- With 8 conversations or more the drafter's pack is 4% slower than with `--spec 0`: the drafter's features are
+  computed for every row without drafting.
 - The engine's measured round policy (`measured_rounds`) is off for Ling: it cuts a round into several windows, and a
   session other than the first then loses a one-row window's state row to another session's window (with the KV pool
   only the first session has the second state buffer). It was also slower at 4 and 8 conversations.
-- The drafter's memory: 40 KiB a token a slot, reserved for the whole context (5.1 GiB at 131,072). Not tried: its
-  cells in the pool beside the target's, or a quantized format.
+- The drafter's cells are FP16, 40 KiB a token: six times the model's own. A quantized format was not tried.
 - For a short prompt the KDA layers are now the largest share of the time.

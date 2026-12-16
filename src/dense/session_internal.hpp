@@ -117,6 +117,9 @@ public:
     // same position finds every cell where it was; `valid` says how many cells below the position are this
     // conversation's.
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
+    // A drafter that attends the whole context keeps cell p of every ring at position p: its rings are cells (cells_bytes,
+    // save_cells, restore_cells: a conversation's first `positions` cells), not running state.
+    bool ring_cells() const { return block_ && m_.w.dflash.whole_context(m_.o.max_context); }
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
     // Ring `p` of layer l (K or V): a ring of dctx_cap cells whole; a wider one (a layer of its own, longer window) the
     // slots of cells [pos - dctx_cap, pos), in one or two parts, so a restore gives that layer the others' context.
@@ -218,6 +221,14 @@ private:
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
     int committed_ = -1;           // the last window's rows decode_kept committed (-1: none yet, settle does it)
+    // The block drafter's context rows that wait: kept rows of batch windows, ctx_wait_ of them from position ctx_pos_ at
+    // the head of st_.dacc (the next window's rows land behind them, batch_take). A batch window that drafts nothing
+    // leaves them waiting while they and its rows (ctx_room_, set by batch_reserve around its settle) fit st_.dacc, so
+    // many conversations a row each write their drafter's context once in kWindow rounds, not every round. Every other
+    // way into the session writes them first (settle, running_state).
+    int ctx_wait_ = 0, ctx_room_ = 0;
+    int64_t ctx_pos_ = 0;
+    Result ctx_rows(int n);
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;
