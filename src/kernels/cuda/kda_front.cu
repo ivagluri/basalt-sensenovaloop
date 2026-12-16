@@ -26,6 +26,8 @@ struct FrontStrides {
     size_t hist_off = 0;
 };
 
+// SEGS: a batch window's form (kda_front_segs), compiled apart so a lone run's kernel carries none of it.
+template <bool SEGS>
 __global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, const float* __restrict__ hist,
                                  const float* __restrict__ conv, const float* __restrict__ a, const float* __restrict__ dt,
                                  const float* __restrict__ a_neg, const float* __restrict__ b_raw, float* __restrict__ qn,
@@ -48,7 +50,7 @@ __global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, c
     // the conv's 3 past rows, oldest first: rows of the whole 3-stream token (3n values)
     const float* past[3] = {hist, hist + (size_t) 3 * n, hist + (size_t) 6 * n};
     float* own_hist = nullptr;   // a one-row segment's history, moved on its row in place
-    if (tok.segs != nullptr) {
+    if (SEGS) {
         int k = 0;
         while (k + 1 < tok.n_segs && (int) t >= tok.segs[k + 1].row0) ++k;
         const SegRow sg = tok.segs[k];
@@ -71,7 +73,7 @@ __global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, c
         acc = fmaf(wv[1 * n + c], h1, acc);
         acc = fmaf(wv[0 * n + c], h0, acc);
         y[s] = acc / (1.0f + expf(-acc));  // SiLU
-        if (own_hist != nullptr) {   // (this thread alone reads and writes its channel of the segment's history)
+        if (SEGS && own_hist != nullptr) {   // (this thread alone reads and writes its channel of the segment's history)
             own_hist[(size_t) s * n + c] = h1;
             own_hist[(size_t) 3 * n + (size_t) s * n + c] = h2;
             own_hist[(size_t) 6 * n + (size_t) s * n + c] = xs[c];
@@ -156,7 +158,7 @@ void kda_front_segs(const float* x, const SegRow* segs, int n_segs, size_t hist_
     tok.segs = segs;
     tok.n_segs = n_segs;
     tok.hist_off = hist_off;
-    kda_front_kernel<<<dim3((unsigned) n_heads, (unsigned) rows), hc, 0, stream>>>(
+    kda_front_kernel<true><<<dim3((unsigned) n_heads, (unsigned) rows), hc, 0, stream>>>(
         x, n, x, conv, a, dt, a_neg, b_raw, fronts, fronts + n, fronts + 2 * n, fronts + 3 * n, fronts + 4 * n, hc, tok);
 }
 
@@ -164,7 +166,7 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
                const float* a_neg, const float* b_raw, float* qn, float* kn, float* vout, float* g, float* beta,
                int n_heads, int hc, cudaStream_t stream) {
     if (n_heads <= 0 || hc <= 0 || hc > 1024) return;
-    kda_front_kernel<<<n_heads, hc, 0, stream>>>(x, x_stride, hist, conv, a, dt, a_neg, b_raw, qn, kn, vout, g, beta,
+    kda_front_kernel<false><<<n_heads, hc, 0, stream>>>(x, x_stride, hist, conv, a, dt, a_neg, b_raw, qn, kn, vout, g, beta,
                                                  hc, FrontStrides{});
 }
 
@@ -180,7 +182,7 @@ void kda_front_rows(const float* ext, const float* conv, const float* a, const f
     tok.out = front;
     tok.beta = front;
     tok.dot = fronts + 4 * n + (size_t) n_heads;
-    kda_front_kernel<<<dim3((unsigned) n_heads, (unsigned) rows), hc, 0, stream>>>(
+    kda_front_kernel<false><<<dim3((unsigned) n_heads, (unsigned) rows), hc, 0, stream>>>(
         ext + 3 * row, n, ext, conv, a, dt, a_neg, b_raw, fronts, fronts + n, fronts + 2 * n, fronts + 3 * n,
         fronts + 4 * n, hc, tok);
 }

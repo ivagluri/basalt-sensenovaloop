@@ -179,8 +179,9 @@ The pack is 4.8 GiB; the conversion takes about 18 minutes on Linux.
 | this pack | 16,385 | 10,112 | 369 / 342 / 370 |
 | llama.cpp Q8_0 | | | 228 to 239 |
 
-RTX 5070 Ti, 300 W. On the same 6,153-token prompt llama.cpp's Q8_0 reads 7.6k t/s and this pack 14.1k. No KLD against
-BF16 yet. Numbers: [model guide](docs/models/ling3.md#measurements).
+RTX 5070 Ti, 300 W. On the same 6,153-token prompt llama.cpp's Q8_0 reads 7.6k t/s and this pack 14.1k. Against the
+BF16 checkpoint the pack scores KLD 0.0192 and 96.0% same top-1 on the quality suite. Up to 64 conversations decode
+together (2,485 tok/s at 64). Numbers: [model guide](docs/models/ling3.md#measurements).
 
 ### Notes
 
