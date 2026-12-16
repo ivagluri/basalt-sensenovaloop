@@ -163,9 +163,27 @@ every slot's tokens equal its run alone (`tools/batch_identity.py`):
 - The together numbers count the wall time from the first request to the last one's end, prompts and admission
   included; the steady step is the time the second 256 tokens took (the 512-token run less the 256-token run).
 - A step costs about 2.4 ms plus 0.31 ms a conversation, so many slots approach about 3,200 tok/s and 64 slots give 7.8
-  times one slot's steady rate. Not profiled by layer. An estimate of why: one conversation reads 9 of a layer's 128
-  experts a step and 64 read nearly all of them (3.6 GiB), and each conversation's KDA states are 18 MiB read and
-  written a step, so a 64-slot step moves about 7 GiB.
+  times one slot's steady rate.
+- Where a step's time goes, by a build that waits for the card between a window's parts (so one conversation's 3.8 ms
+  is above its 2.7 ms step; at 64 the sum is the step):
+
+  | ms a step | 1 | 8 | 16 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | KDA, 18 layers: the projections | 0.89 | 0.86 | 0.96 | 1.81 |
+  | KDA: the convolution and gates | 0.20 | 0.27 | 0.32 | 0.69 |
+  | KDA: the state scan | 0.30 | 1.31 | 2.22 | 7.35 |
+  | KDA: the norm and output | 0.35 | 0.37 | 0.49 | 0.77 |
+  | latent attention, 6 layers | 0.49 | 0.64 | 1.22 | 5.45 |
+  | experts, 23 layers: router and shared | 0.48 | 0.54 | 0.64 | 1.05 |
+  | experts: the routed ones | 0.71 | 2.44 | 3.39 | 4.92 |
+  | output head | 0.33 | 0.33 | 0.50 | 0.51 |
+  | sum | 3.8 | 6.8 | 9.8 | 22.6 |
+
+  A conversation more costs 0.11 ms in the scan, 0.09 in the latent attention and 0.05 in the experts. At 64 the
+  routed experts read nearly all 3.6 GiB in 4.9 ms, close to the card's memory bandwidth (896 GB/s). The scan moves
+  each conversation's 18 MiB of state in and out, 2.3 GiB a step, at about 340 GB/s. The latent attention reads little
+  (a few hundred short cells a conversation) and still takes a quarter of the step; sizing its launches for 512 cells
+  in place of 4,096 took 6% off it, so the padding is not the cause, which was not found.
 - `--diag-batch-check` passes (224 windows of 4 sessions, and a 10,243-token prompt read beside their rounds). A
   session keeps a batch window's rows of its own until its commit, 32 MiB a slot (a slot's own buffers are 124 MiB).
 
@@ -214,7 +232,8 @@ card's row: one run):
 
 ## Open
 
-- A per-layer profile of a many-slot step (the estimate above is not measured).
+- Many slots: the latent attention's cost a conversation (0.09 ms, a quarter of a 64-slot step) has no cause found, and
+  the KDA scan runs at about 40% of the memory bandwidth.
 - With 8 conversations or more the drafter's pack is 4% slower than with `--spec 0`: the drafter's features are
   computed for every row without drafting.
 - The engine's measured round policy (`measured_rounds`) is off for Ling: it cuts a round into several windows, and a
