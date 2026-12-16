@@ -1,0 +1,260 @@
+// tests/kernels/mla_latent_parity.cpp - the dense stack's latent attention kernels (kernels/mla_latent.hpp) against a CPU
+// reference in double: prep (the q_a rows, the cells), query, attend and heads_out, for rows appended at cells that cross
+// the 64-cell chunks and the 8-row groups, up to the last cell; and the same bits when the cells sit `cell_bytes` apart
+// in a pooled range (other caches' bytes between them left alone).
+#include "basalt/kernels/mla_latent.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+namespace mla = basalt::kernels::mla;
+constexpr int kLatent = mla::kLatent, kRope = mla::kRope, kRow = mla::kRow;
+
+int g_failures = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++g_failures;
+    }
+}
+
+struct Rng {
+    uint64_t s;
+    float next() {   // [-1, 1)
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        return (float) ((s >> 11) * (1.0 / 9007199254740992.0)) * 2.0f - 1.0f;
+    }
+};
+
+template <class T> T* dev(const std::vector<T>& h) {
+    T* p = nullptr;
+    cudaMalloc(&p, h.size() * sizeof(T));
+    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    return p;
+}
+template <class T> std::vector<T> host(const T* d, size_t n) {
+    std::vector<T> h(n);
+    cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    return h;
+}
+template <class T> bool same(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+float half_value(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0 ? std::ldexp((float) m, -24) : std::ldexp((float) (m + 1024), e - 25);
+    return (h & 0x8000) ? -v : v;
+}
+
+// Q8_0 rows: blocks of an fp16 scale and 32 int8 codes; `vals` gets what they hold
+std::vector<uint8_t> q8_rows(Rng& r, size_t rows, int cols, std::vector<double>& vals) {
+    std::vector<uint8_t> raw(rows * (size_t) (cols / 32) * 34);
+    vals.resize(rows * (size_t) cols);
+    for (size_t b = 0; b < rows * (size_t) (cols / 32); ++b) {
+        const __half d = __float2half(0.002f + 0.001f * (r.next() + 1.0f));
+        std::memcpy(&raw[b * 34], &d, 2);
+        for (int j = 0; j < 32; ++j) {
+            const int8_t q = (int8_t) std::lround(127.0f * r.next());
+            raw[b * 34 + 2 + (size_t) j] = (uint8_t) q;
+            vals[b * 32 + (size_t) j] = (double) __half2float(d) * q;
+        }
+    }
+    return raw;
+}
+
+// max |a - b| over max |b|
+double rel_err(const std::vector<float>& a, const std::vector<double>& b) {
+    double e = 0, m = 0;
+    for (size_t i = 0; i < b.size(); ++i) {
+        e = std::max(e, std::fabs((double) a[i] - b[i]));
+        m = std::max(m, std::fabs(b[i]));
+    }
+    return m > 0 ? e / m : e;
+}
+
+// pair i's angle at a position, in fp32 as the checkpoint's code forms it (inv_freq, then the product)
+double angle(int pos, int i, float theta) {
+    const float inv = 1.0f / std::pow(theta, (float) (2 * i) / (float) kRope);
+    return (double) ((float) pos * inv);
+}
+
+/// `P` cells already in the cache, `T` rows appended; `max_cells` sizes the launch.
+void run(int heads, int P, int T, int max_cells, uint64_t seed) {
+    constexpr int qr = 256, nope = 128, v = 128;
+    constexpr float eps = 1e-6f, theta = 6e6f;
+    const int ld = qr + kRow, n_cells = P + T;
+    const float scale = 1.0f / std::sqrt((float) (nope + kRope));
+    Rng r{seed};
+    char what[200];
+    std::vector<float> q_norm(qr), kv_norm(kLatent);
+    for (float& x : q_norm) x = 1.0f + 0.3f * r.next();
+    for (float& x : kv_norm) x = 1.0f + 0.3f * r.next();
+    std::vector<double> kb_vals, vb_vals;
+    const std::vector<uint8_t> kb = q8_rows(r, (size_t) heads * kLatent, nope, kb_vals);
+    const std::vector<uint8_t> vb = q8_rows(r, (size_t) heads * v, kLatent, vb_vals);
+    // every cell's row goes through prep (the earlier ones in one call at cell 0, the test's rows at cell P)
+    std::vector<float> x((size_t) n_cells * ld), qb((size_t) T * heads * (nope + kRope)), gate((size_t) T * heads);
+    for (float& a : x) a = r.next();
+    for (float& a : qb) a = r.next();
+    for (float& a : gate) a = 3.0f * r.next();
+    std::vector<int32_t> pos((size_t) n_cells * 3);
+    for (int c = 0; c < n_cells; ++c) pos[(size_t) c * 3] = pos[(size_t) c * 3 + 1] = pos[(size_t) c * 3 + 2] = c;
+    const int32_t first0[2] = {0, 0}, firstP[2] = {P, 0};
+
+    float* d_x = dev(x);
+    float* d_qn = dev(q_norm);
+    float* d_kvn = dev(kv_norm);
+    float* d_qb = dev(qb);
+    float* d_gate = dev(gate);
+    uint8_t* d_kb = dev(kb);
+    uint8_t* d_vb = dev(vb);
+    int32_t* d_pos = dev(pos);
+    int32_t* d_first0 = dev(std::vector<int32_t>(first0, first0 + 2));
+    int32_t* d_firstP = dev(std::vector<int32_t>(firstP, firstP + 2));
+    float *d_qa = nullptr, *d_qcur = nullptr, *d_olat = nullptr, *d_y = nullptr, *d_work = nullptr;
+    cudaMalloc(&d_qa, (size_t) n_cells * qr * sizeof(float));
+    cudaMalloc(&d_qcur, (size_t) T * heads * kRow * sizeof(float));
+    cudaMalloc(&d_olat, (size_t) T * heads * kLatent * sizeof(float));
+    cudaMalloc(&d_y, (size_t) T * heads * v * sizeof(float));
+    cudaMalloc(&d_work, mla::attend_scratch_floats(heads, max_cells) * sizeof(float));
+
+    // the cells end to end, then `stride` bytes apart with 0xff (FP16 NaNs) between them
+    const int64_t stride = 3 * (int64_t) kRow * 2 + 16;
+    std::vector<float> olat[2], y[2], qa[2];
+    std::vector<uint16_t> cells[2];
+    for (int form = 0; form < 2; ++form) {
+        const int64_t cs = form ? stride : 0, step = form ? stride : kRow * 2;
+        const size_t bytes = (size_t) n_cells * (size_t) step;
+        uint8_t* d_cache = nullptr;
+        cudaMalloc(&d_cache, bytes);
+        cudaMemset(d_cache, 0xff, bytes);
+        if (P > 0) mla::prep(d_x, ld, P, qr, d_qn, d_kvn, eps, d_pos, d_first0, theta, d_qa, (uint16_t*) d_cache, 0, cs);
+        mla::prep(d_x + (size_t) P * ld, ld, T, qr, d_qn, d_kvn, eps, d_pos + (size_t) P * 3, d_firstP, theta, d_qa + (size_t) P * qr,
+                  (uint16_t*) d_cache, 0, cs);
+        mla::query(d_qb, d_kb, d_pos + (size_t) P * 3, theta, T, heads, nope, d_qcur, 0);
+        mla::attend(d_qcur, (const uint16_t*) d_cache, d_firstP, T, heads, max_cells, scale, d_work, d_olat, 0, cs);
+        mla::heads_out(d_olat, d_vb, d_gate, T, heads, v, d_y, 0);
+        check(cudaDeviceSynchronize() == cudaSuccess, "the kernels run");
+        const std::vector<uint8_t> raw = host(d_cache, bytes);
+        cells[form].resize((size_t) n_cells * kRow);
+        bool gaps = true;
+        for (int c = 0; c < n_cells; ++c) {
+            std::memcpy(&cells[form][(size_t) c * kRow], &raw[(size_t) c * (size_t) step], (size_t) kRow * 2);
+            for (size_t i = (size_t) kRow * 2; i < (size_t) step; ++i) gaps = gaps && raw[(size_t) c * (size_t) step + i] == 0xff;
+        }
+        std::snprintf(what, sizeof what, "%d heads, %d + %d cells: the bytes between spaced cells are left alone", heads, P, T);
+        check(gaps, what);
+        olat[form] = host(d_olat, (size_t) T * heads * kLatent);
+        y[form] = host(d_y, (size_t) T * heads * v);
+        qa[form] = host(d_qa, (size_t) n_cells * qr);
+        cudaFree(d_cache);
+    }
+    std::snprintf(what, sizeof what, "%d heads, %d + %d cells: spaced cells give the bits of end-to-end ones", heads, P, T);
+    check(same(cells[0], cells[1]) && same(olat[0], olat[1]) && same(y[0], y[1]) && same(qa[0], qa[1]), what);
+
+    // the reference: prep
+    std::vector<double> ref_qa((size_t) n_cells * qr), ref_cell((size_t) n_cells * kRow);
+    for (int c = 0; c < n_cells; ++c) {
+        const float* row = &x[(size_t) c * ld];
+        double sq = 0, sl = 0;
+        for (int i = 0; i < qr; ++i) sq += (double) row[i] * row[i];
+        for (int i = 0; i < kLatent; ++i) sl += (double) row[qr + i] * row[qr + i];
+        const double qs = 1.0 / std::sqrt(sq / qr + eps), ls = 1.0 / std::sqrt(sl / kLatent + eps);
+        for (int i = 0; i < qr; ++i) ref_qa[(size_t) c * qr + i] = row[i] * qs * q_norm[i];
+        for (int i = 0; i < kLatent; ++i) ref_cell[(size_t) c * kRow + i] = row[qr + i] * ls * kv_norm[i];
+        for (int i = 0; i < kRope / 2; ++i) {
+            const double ang = angle(c, i, theta);
+            const double a = row[qr + kLatent + 2 * i], b = row[qr + kLatent + 2 * i + 1];
+            ref_cell[(size_t) c * kRow + kLatent + 2 * i] = a * std::cos(ang) - b * std::sin(ang);
+            ref_cell[(size_t) c * kRow + kLatent + 2 * i + 1] = b * std::cos(ang) + a * std::sin(ang);
+        }
+    }
+    std::vector<float> cellf(cells[0].size());
+    for (size_t i = 0; i < cellf.size(); ++i) cellf[i] = half_value(cells[0][i]);
+    const double e_qa = rel_err(qa[0], ref_qa), e_cell = rel_err(cellf, ref_cell);
+    std::snprintf(what, sizeof what, "%d heads, %d + %d cells: prep's q_a rows (%.2e) and cells (%.2e, FP16)", heads, P, T, e_qa, e_cell);
+    check(e_qa < 1e-5 && e_cell < 1e-3, what);
+
+    // query, attend over the cells as stored, heads_out
+    std::vector<double> ref_qcur((size_t) T * heads * kRow), ref_olat((size_t) T * heads * kLatent), ref_y((size_t) T * heads * v);
+    std::vector<double> sc((size_t) n_cells);
+    for (int t = 0; t < T; ++t)
+        for (int h = 0; h < heads; ++h) {
+            const float* q = &qb[((size_t) t * heads + h) * (nope + kRope)];
+            double* qc = &ref_qcur[((size_t) t * heads + h) * kRow];
+            for (int l = 0; l < kLatent; ++l) {
+                double acc = 0;
+                for (int j = 0; j < nope; ++j) acc += kb_vals[((size_t) h * kLatent + l) * nope + j] * q[j];
+                qc[l] = acc;
+            }
+            for (int i = 0; i < kRope / 2; ++i) {
+                const double ang = angle(P + t, i, theta);
+                const double a = q[nope + 2 * i], b = q[nope + 2 * i + 1];
+                qc[kLatent + 2 * i] = a * std::cos(ang) - b * std::sin(ang);
+                qc[kLatent + 2 * i + 1] = b * std::cos(ang) + a * std::sin(ang);
+            }
+            const int last = P + t;
+            double mx = -1e300;
+            for (int c = 0; c <= last; ++c) {
+                double acc = 0;
+                for (int i = 0; i < kRow; ++i) acc += qc[i] * cellf[(size_t) c * kRow + i];
+                sc[(size_t) c] = acc * scale;
+                mx = std::max(mx, sc[(size_t) c]);
+            }
+            double sum = 0;
+            for (int c = 0; c <= last; ++c) sum += (sc[(size_t) c] = std::exp(sc[(size_t) c] - mx));
+            double* o = &ref_olat[((size_t) t * heads + h) * kLatent];
+            for (int c = 0; c <= last; ++c)
+                for (int i = 0; i < kLatent; ++i) o[i] += sc[(size_t) c] / sum * cellf[(size_t) c * kRow + i];
+            const double g = 1.0 / (1.0 + std::exp(-(double) gate[(size_t) t * heads + h]));
+            for (int rr = 0; rr < v; ++rr) {
+                double acc = 0;
+                for (int i = 0; i < kLatent; ++i) acc += vb_vals[((size_t) h * v + rr) * kLatent + i] * o[i];
+                ref_y[((size_t) t * heads + h) * v + rr] = g * acc;
+            }
+        }
+    const double e_q = rel_err(host(d_qcur, (size_t) T * heads * kRow), ref_qcur), e_o = rel_err(olat[0], ref_olat),
+                 e_y = rel_err(y[0], ref_y);
+    std::snprintf(what, sizeof what, "%d heads, %d + %d cells of %d: query %.2e, attend %.2e, heads_out %.2e", heads, P, T, max_cells, e_q,
+                  e_o, e_y);
+    check(e_q < 1e-5 && e_o < 1e-4 && e_y < 1e-4, what);
+    for (void* p : {(void*) d_x, (void*) d_qn, (void*) d_kvn, (void*) d_qb, (void*) d_gate, (void*) d_kb, (void*) d_vb, (void*) d_pos,
+                    (void*) d_first0, (void*) d_firstP, (void*) d_qa, (void*) d_qcur, (void*) d_olat, (void*) d_y, (void*) d_work})
+        cudaFree(p);
+}
+
+}  // namespace
+
+int main() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    uint64_t seed = 1;
+    struct Case {
+        int P, T, max_cells;
+    };
+    // a lone first row; rows from an empty cache past a chunk; rows across a chunk's end; a row at each side of it; more rows
+    // than a group; the last cells of the widest launch
+    for (const Case c : {Case{0, 1, 4096}, Case{0, 65, 4096}, Case{62, 3, 4096}, Case{63, 1, 256}, Case{64, 1, 256},
+                         Case{200, 17, 4096}, Case{mla::kMaxCells - 9, 9, mla::kMaxCells}})
+        for (int heads : {16, 8}) run(heads, c.P, c.T, c.max_cells, seed++);
+    if (g_failures) {
+        std::printf("MLA LATENT PARITY: %d FAILURES\n", g_failures);
+        return 1;
+    }
+    std::printf("MLA LATENT PARITY: ok\n");
+    return 0;
+}

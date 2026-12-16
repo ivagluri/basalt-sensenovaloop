@@ -247,44 +247,28 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
         q8_shapes.push_back({{g.n_vocab}, 1, H, wg::Epilogue::Store});
     }
     partial = tickets = 0;
-    for (const Shape& sh : q8_shapes)
-        for (const wg::Format f : {wg::Format::F8, wg::Format::Nvfp4, wg::Format::Bf16, wg::Format::Q8}) {
+    const auto size = [&](const Shape& sh, std::initializer_list<wg::Format> formats) {
+        for (const wg::Format f : formats) {
             if (sh.K <= 0 || sh.K % 256 != 0) continue;
             wg::Call c;
             c.fmt = f;
             c.K = sh.K;
             c.n = sh.n;
-            c.epi = sh.epi;
+            c.epi = f == wg::Format::Q8 && sh.epi == wg::Epilogue::SwiGLU ? wg::Epilogue::Store : sh.epi;   // a Q8 pair stores both
             bool ok = true;
             for (int i = 0; i < sh.n; ++i) {
                 c.m[i].rows = sh.rows[i];
                 ok = ok && sh.rows[i] > 0 && (f == wg::Format::F8 || f == wg::Format::Q8 || sh.rows[i] % 128 == 0);
             }
-            if (!ok || (f != wg::Format::Nvfp4 && f != wg::Format::Q8 && sh.epi == wg::Epilogue::SwiGLU)) continue;
-            size_t p, t;
-            wg::workspace_need(c, p, t);
-            partial = std::max(partial, p * (rows / wg::kRows));
-            tickets = std::max(tickets, t * (rows / wg::kRows));
-        }
-    for (const Shape& sh : shapes)
-        for (const wg::Format f : {wg::Format::F8, wg::Format::Nvfp4, wg::Format::Bf16}) {
-            if (sh.K <= 0 || sh.K % 256 != 0) continue;
-            wg::Call c;
-            c.fmt = f;
-            c.K = sh.K;
-            c.n = sh.n;
-            c.epi = sh.epi;
-            bool ok = true;
-            for (int i = 0; i < sh.n; ++i) {
-                c.m[i].rows = sh.rows[i];
-                ok = ok && sh.rows[i] > 0 && (f == wg::Format::F8 || sh.rows[i] % 128 == 0);
-            }
-            if (!ok || (f != wg::Format::Nvfp4 && sh.epi == wg::Epilogue::SwiGLU)) continue;
+            if (!ok || (f != wg::Format::Nvfp4 && c.epi == wg::Epilogue::SwiGLU)) continue;
             size_t p, t;
             wg::workspace_need(c, p, t);
             partial = std::max(partial, p * (rows / wg::kRows));   // a batch window's row groups each have their own part
             tickets = std::max(tickets, t * (rows / wg::kRows));
         }
+    };
+    for (const Shape& sh : shapes) size(sh, {wg::Format::F8, wg::Format::Nvfp4, wg::Format::Bf16});
+    for (const Shape& sh : q8_shapes) size(sh, {wg::Format::F8, wg::Format::Nvfp4, wg::Format::Bf16, wg::Format::Q8});
 }
 
 size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int rows) {

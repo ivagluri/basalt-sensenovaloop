@@ -1,5 +1,6 @@
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
+#include "forward_ops_latent.hpp"
 #include "forward_ops_windowed.hpp"
 
 namespace basalt::dense {
@@ -69,7 +70,8 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             if (L.kind == Mixer::Kda) {
                 chunk_kda(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else if (L.kind == Mixer::Mla) {
-                chunk_mla(m, L, st.kc[(size_t) m.attn_index[(size_t) il]], T, s, true);
+                const int ai = m.attn_index[(size_t) il];
+                chunk_mla(m, L, st.kc[(size_t) ai], st.kq[(size_t) ai].cs, T, s, true);
             } else if (L.kind == Mixer::Gdn) {
                 chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else {
@@ -82,7 +84,8 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             if (L.kind == Mixer::Kda) {
                 chunk_kda(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else if (L.kind == Mixer::Mla) {
-                chunk_mla(m, L, st.kc[(size_t) m.attn_index[(size_t) il]], T, s);
+                const int ai = m.attn_index[(size_t) il];
+                chunk_mla(m, L, st.kc[(size_t) ai], st.kq[(size_t) ai].cs, T, s);
             } else if (L.kind == Mixer::Gdn) {
                 chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
             } else if (L.kind == Mixer::ShortConv) {
