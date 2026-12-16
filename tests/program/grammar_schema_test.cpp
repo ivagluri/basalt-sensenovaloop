@@ -802,6 +802,7 @@ int run_grammar_schema_test() {
     test_tools();
     test_ernie55_tool_form();
     test_wrapperless_tool_form();
+    test_newline_tool_form();
     test_shared_block_tool_form();
     test_text_unions();
     test_union_parameters();
