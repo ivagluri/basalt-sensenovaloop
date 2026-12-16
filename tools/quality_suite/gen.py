@@ -4,11 +4,12 @@
 DATA_DIR holds the six public datasets (see docs/precision/quality-suite.md). Output: OUT_DIR/corpus.jsonl (corpus_smoke.jsonl
 with --smoke), one conversation per line: {id, source, ids}. Token ids are exact (prompt ids from the chat template +
 generated ids), never re-tokenized. The chat markup follows the checkpoint's family (common.chat_family): Gemma 4's
-chat template, or Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off."""
+chat template, Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off, or Ling 3's chat
+template with thinking off."""
 import argparse, glob, gzip, importlib, json, os, random, re, sys, time
 import pandas as pd
 from transformers import AutoTokenizer
-from common import chat_family, qwen4_special_ids, special_ids
+from common import chat_family, ling3_special_ids, qwen4_special_ids, special_ids
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, help="BF16 checkpoint directory (tokenizer, chat template and weights)")
@@ -26,9 +27,12 @@ os.makedirs(args.out, exist_ok=True)
 MODEL_DIR, D = args.model, args.data
 rng = random.Random(1234)
 FAMILY = chat_family(MODEL_DIR)
-QWEN4 = FAMILY == "qwen4"
-tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=QWEN4)  # Qwen4's tokenizer is the checkpoint's own code
-S = qwen4_special_ids(tok) if QWEN4 else special_ids(tok)
+QWEN4, LING3 = FAMILY == "qwen4", FAMILY == "ling3"
+# Qwen4's tokenizer is the checkpoint's own code; Ling 3's own config class is the one vLLM's model reads (transformers'
+# bailing_hybrid config renames head_dim and refuses the checkpoint's integer kda_lower_bound)
+REMOTE = QWEN4 or LING3
+tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=REMOTE)
+S = qwen4_special_ids(tok) if QWEN4 else ling3_special_ids(tok) if LING3 else special_ids(tok)
 N = {"chat": 150, "code": 80, "reason": 60, "multi": 70, "tools": 50, "long": 7}
 SMOKE = args.smoke
 if SMOKE:
@@ -55,6 +59,16 @@ if QWEN4:
         segs = [s for s in encoder.encode([{"role": role, "content": content}], add_generation_prompt=True, reasoning_effort="off")
                 if not s.tag.startswith("sys/")]
         return tok.tokenize_segment("\n", allow_special=True) + [t for s in segs for t in tok.tokenize_segment(s.text, allow_special=s.allow_special)]
+
+if LING3:
+    def prompt_ids(messages, tools=None):
+        return enc(tok.apply_chat_template(messages, tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=False))
+
+    def next_turn(role, content):
+        """A user turn or a tool result (an OBSERVATION turn) and the next assistant header with the empty think block, as
+        the template renders them after the model's <|role_end|>."""
+        turn = f"<role>OBSERVATION</role>\n<tool_response>\n{content}\n</tool_response>" if role == "tool" else f"<role>HUMAN</role>{content}"
+        return enc(turn + "<|role_end|><role>ASSISTANT</role>\n<think></think>")
 
 convs = []  # {id, source, ids, users: [remaining user texts], tools_info, max_tokens}
 # chat: ultrachat (MIT); about half get a second turn
@@ -128,14 +142,15 @@ if N["long"]:
 
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
-if QWEN4: _kw["trust_remote_code"] = True
+if REMOTE: _kw["trust_remote_code"] = True
 llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=0.92,
           max_num_batched_tokens=4096, enable_prefix_caching=False, seed=0, disable_log_stats=False, **_kw)
-END = S["<|im_end|>"] if QWEN4 else S["<turn|>"]  # end of the assistant turn
-stops = [END] if QWEN4 else [S["<turn|>"], S["<|tool_response>"]]
+TURNS = QWEN4 or LING3  # a tool call ends its turn with the end token, and the tool's result is a turn of its own
+END = S["<|im_end|>"] if QWEN4 else S["<|role_end|>"] if LING3 else S["<turn|>"]  # end of the assistant turn
+stops = [END] if TURNS else [S["<turn|>"], S["<|tool_response>"]]
 
-def qwen4_next(c, g):
-    """After a Qwen4 assistant turn (ended by <|im_end|>): a tool call gets the dataset's canned result as a tool turn (once;
+def turn_next(c, g):
+    """After a Qwen4 or Ling 3 assistant turn (ended by its end token): a tool call gets the dataset's canned result as a tool turn (once;
     a second call ends the conversation), a pending user turn follows, or the conversation is done."""
     if S["<tool_call>"] in g:
         if c.get("tool_resp") is None: c["done"] = True; return
@@ -161,7 +176,7 @@ while True:
         if fin == "stop" and (not g or g[-1] not in stops): g.append(END)
         c["ids"] += g; c["ngen"] += len(g)
         if fin != "stop": c["done"] = True; continue
-        if QWEN4: qwen4_next(c, g); continue
+        if TURNS: turn_next(c, g); continue
         if g[-1] == S["<|tool_response>"]:
             name = re.search(r"call:([\w.-]+)", tok.decode(g[:-0 or None], skip_special_tokens=False))
             try: v = json.loads(c["tool_resp"])
