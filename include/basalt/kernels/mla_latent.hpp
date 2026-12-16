@@ -24,9 +24,10 @@ constexpr int kRowGroup = 8;             ///< rows attend runs at once (its part
 
 /// x: [T] rows of ld floats, q_a (q_rank values) then the latent's raw kLatent + kRope. q_out [T][q_rank]: q_a normed by
 /// q_norm. The latent normed by kv_norm and the rope dims turned at pos[3 t] go to cell `first[0] + t` of `cache` (FP16,
-/// kRow values a cell). eps: the norms' epsilon.
+/// kRow values a cell). eps: the norms' epsilon. cell_bytes: the bytes from a cell of `cache` to its next (a multiple of 16;
+/// 0: end to end, kRow * 2), as attend's.
 void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const float* kv_norm, float eps, const int32_t* pos,
-          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream);
+          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes = 0);
 
 /// q: [T][heads][nope + kRope] (q_b's rows). qcur [T][heads][kRow]: k_b[h] . q_nope, then q_rope turned at pos[3 t].
 void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream);
@@ -38,7 +39,7 @@ size_t attend_scratch_floats(int heads, int max_cells);
 /// max_cells: the session's cells (at most kMaxCells), which sizes the launch (chunks past a row's cell are empty).
 /// heads: 8 or 16 (or a multiple of 16).
 void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int T, int heads, int max_cells, float scale,
-            float* scratch, float* o_lat, void* stream);
+            float* scratch, float* o_lat, void* stream, int64_t cell_bytes = 0);
 
 /// y [T][heads][v]: sigmoid(gate[t][h]) * (v_b[h] . o_lat[t][h]).
 void heads_out(const float* o_lat, const void* v_b, const float* gate, int T, int heads, int v, float* y, void* stream);

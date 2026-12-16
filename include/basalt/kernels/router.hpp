@@ -25,7 +25,7 @@ struct RouterArgs {
     /// weights stay the unbiased s of the chosen, normalised as above.  0 = the plain router, bit for bit.
     float prior = 0.0f;
     ResidentTabs held;
-    /// Group-limited choice (DeepSeek-V3's noaux_tc, a sigmoid or sqrt-softplus gate): the experts in `groups` contiguous groups,
+    /// Group-limited choice (a sigmoid or sqrt-softplus gate): the experts in `groups` contiguous groups,
     /// a group scored by the sum of its two largest biased scores, only the experts of the `groups_used` best groups eligible
     /// (the lower index wins a tie, as everywhere here). 1 and 1: every expert, the plain router's kernels.
     int groups = 1, groups_used = 1;

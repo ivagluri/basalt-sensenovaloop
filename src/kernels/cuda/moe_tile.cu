@@ -24,7 +24,7 @@ namespace {
 namespace xt = basalt::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
-constexpr int kLingWidth = 1536;           // and NVFP4 at this hidden width, the same expert width (Ling-3.0-tiny)
+constexpr int kNarrowWidth = 1536;           // and NVFP4 at this hidden width, the same expert width
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -216,7 +216,7 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    const bool width = e.hidden == kHidden || (e.hidden == kLingWidth && e.type == xt::kNvfp4);
+    const bool width = e.hidden == kHidden || (e.hidden == kNarrowWidth && e.type == xt::kNvfp4);
     if (!width || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
         (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
         basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
@@ -242,8 +242,19 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-    if (e.hidden == kLingWidth) {   // NVFP4 (check_shape): the same shapes at this width (not the compact cards' bulk ones)
-        const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
+    if (e.hidden == kNarrowWidth) {   // NVFP4 (check_shape): the same shapes at this width (not the compact cards' bulk ones)
+        if (p.pairs < kWideGateUp) {
+            gate_up_one<GateUpSmallT<kNarrowWidth>, kNarrowWidth>(e, p, x, h, s);
+        } else {
+            const int words = rows * kNarrowWidth / 2;
+            launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+            if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidT<kNarrowWidth>, kNarrowWidth>(e, p, xh, h, s);
+            else gate_up_one<GateUpT<kNarrowWidth>, kNarrowWidth>(e, p, xh, h, s);
+        }
+        check("moe gate_up_tile");
+        return;
+    }
+    const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
     if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
@@ -279,9 +290,9 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
-    if (e.hidden == kLingWidth) {
-        if (p.pairs < kWideDown) down_one<Down, kLingWidth>(e, p, h, y, (cudaStream_t) stream);
-        else down_one<DownWide, kLingWidth>(e, p, h, y, (cudaStream_t) stream);
+    if (e.hidden == kNarrowWidth) {
+        if (p.pairs < kWideDown) down_one<Down, kNarrowWidth>(e, p, h, y, (cudaStream_t) stream);
+        else down_one<DownWide, kNarrowWidth>(e, p, h, y, (cudaStream_t) stream);
         check("moe down_tile");
         return;
     }
@@ -374,7 +385,7 @@ __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsi
 
 bool layout_dims_ok(const NativeExpertLayout& L) {
     return (L.n_embd == kHidden && L.n_ff == kFf) || (L.n_embd == kInkWidth && L.n_ff == kInkFf) ||
-           (L.n_embd == kLingWidth && L.n_ff == kFf && L.gu_type == xt::kNvfp4);
+           (L.n_embd == kNarrowWidth && L.n_ff == kFf && L.gu_type == xt::kNvfp4);
 }
 
 }  // namespace
@@ -414,7 +425,7 @@ void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p
         else layout_gate_up_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, xh, h, s);
     } else {
         if (ink) layout_gate_up_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s);
-        else if (L.n_embd == kLingWidth) layout_gate_up_by_pairs<xt::kNvfp4, kLingWidth, kFf>(L, n_expert, p, xh, h, s);
+        else if (L.n_embd == kNarrowWidth) layout_gate_up_by_pairs<xt::kNvfp4, kNarrowWidth, kFf>(L, n_expert, p, xh, h, s);
         else layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, xh, h, s);
     }
     check("moe gate_up_layout");
@@ -429,7 +440,7 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
         else layout_down_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, h, y, s);
     } else {
         if (ink) layout_down_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
-        else if (L.n_embd == kLingWidth) layout_down_by_pairs<xt::kNvfp4, kLingWidth, kFf>(L, n_expert, p, h, y, s);
+        else if (L.n_embd == kNarrowWidth) layout_down_by_pairs<xt::kNvfp4, kNarrowWidth, kFf>(L, n_expert, p, h, y, s);
         else layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, h, y, s);
     }
     check("moe down_layout");
