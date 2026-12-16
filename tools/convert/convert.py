@@ -96,7 +96,8 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
   pack: routed experts NVFP4, the other projections and the head Q8_0 (--head nvfp4: the head NVFP4); --drafter DIR adds
   openbmb's DSpark drafter (MiniCPM5-15B-A2.5B-DSpark) as dflash.* tensors.
   A Ling 3.0 checkpoint (model_type bailing_hybrid, Ling-3.0-tiny; tools/convert/checkpoint_ling3.py) converts to a
-  ling3 pack: routed experts NVFP4, the other projections and the head Q8_0 (--head nvfp4: the head NVFP4).
+  ling3 pack: routed experts NVFP4, the other projections and the head Q8_0 (--head nvfp4: the head NVFP4); --drafter DIR
+  adds inclusionAI's UBTree drafter (Ling-3.0-tiny-UBTree) as dflash.* tensors.
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
 
@@ -929,9 +930,7 @@ def main():
             P.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "bailing_hybrid":
-            if a.drafter:
-                ap.error("--drafter does not go with a ling3 checkpoint yet")
-            import checkpoint_ling3 as G
+            import checkpoint_ling3 as G   # --drafter: inclusionAI's UBTree drafter (Ling-3.0-tiny-UBTree)
             G.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "nanbeige":

@@ -23,6 +23,8 @@ llama.cpp's bailingmoe3 GGUF writes them, its routed experts as the dense stack'
                    times expert_weights_scale
   experts          NVFP4 blobs as qwen35moe's ([gate | up | down] + FP32 tail), the MoE layers only
   head             untied lm_head: Q8_0 (--head nvfp4: NVFP4)
+  drafter          --drafter DIR: the model's UBTree drafter (Ling3UBTreeModel) as dflash.* tensors, converted by
+                   checkpoint_qwen35's Drafter; its token tables are made from this checkpoint's BF16 word embeddings
   tokenizer        byte-level BPE; the split is Qwen2's (the engine's pretok_qwen2; the checkpoint writes it with
                    possessive quantifiers and `\\s*[\\r\\n]`, which split the same), no normalizer in the engine
 
@@ -121,6 +123,8 @@ class Ling3Plan(M.MoePlan):
     RULES = LAYER
     GLOBALS = GLOBAL
     DENSE = False
+    EMBED = "model.word_embeddings.weight"
+    UBTREE = "Ling3UBTreeModel"   # inclusionAI's Ling-3.0-tiny-UBTree: five full-attention layers, the bigram selector
 
     def __init__(self, ck, head=None):
         tc = ck.text

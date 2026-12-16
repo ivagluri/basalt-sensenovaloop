@@ -283,8 +283,8 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     if (g.mla_layers() > 0)
         f += W * mla_row_floats(g) + kernels::mla::attend_scratch_floats(g.n_head, (int) max_context, (int) W) + 8 * 64;
     if (g.kda_layers() > 0)   // KDA: per layer the conv's past rows and the window's q|k|v, and the fronts, until the commit
-        f += (size_t) g.kda_layers() * ((W + 3) * (size_t) g.conv_channels() + W * kda_front_floats(g)) +
-             W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + 4 * 64;
+        f += (size_t) g.kda_layers() * ((W + 3) * (size_t) g.conv_channels() + W * kda_front_floats(g)) + 5 * 64 +   // (and a
+             W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads + (bd.sel_u_scale ? kda_state_floats(g) : 0));   // tree's)
     f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd, rows);
@@ -608,10 +608,15 @@ bool Model::ensure_chunk(std::string& err) {
         b.cvo = pre_arena.take<float>(T * H);
         pre_arena.rewind(phase);
     }
+    if (o.drafter == Drafter::Block && gg.attn_layers() == 0) {   // block_ctx_chunk's keys and values (no attention's here)
+        b.k = pre_arena.take<float>(T * (size_t) w.dflash.n_kv * w.dflash.head_dim);
+        b.v = pre_arena.take<float>(T * (size_t) w.dflash.n_kv * w.dflash.head_dim);
+        pre_arena.rewind(phase);
+    }
     b.g = pre_arena.take<float>(T * gg.n_ff);
     b.u = pre_arena.take<float>(T * gg.n_ff);
     b.h = pre_arena.take<float>(T * gg.n_ff);
-    if (!b.h || !b.x) {
+    if (!b.h || !b.x || (o.drafter == Drafter::Block && !b.v)) {
         err = o.arch + ": the prompt workspaces do not fit their arena";
         return false;
     }
@@ -988,6 +993,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.rec_h = a.take<float>(ng * W * kda_front_floats(g));
         b.kf = a.take<float>(W * (size_t) g.value_width());
         b.kb = a.take<float>(W * (size_t) g.gdn_v_heads);
+        if (o.drafter == Drafter::Block && w.dflash.sel_u_scale) b.kda_snap = a.take<float>(W * kda_state_floats(g));
     }
     if (g.moe_experts > 0 &&
         (cudaStreamCreateWithPriority(&m->ffn_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||

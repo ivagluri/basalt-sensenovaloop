@@ -39,6 +39,10 @@ struct Segs {
     const void* caches = nullptr;
     int64_t caches_stride = 0;
     int n = 0;
+    /// per segment, a tree's masks or null (device memory): a segment's row p then attends the cells before its segment's
+    /// first and, of the segment's own, cell j where bit j of tree[k][p] is set (its ancestors and itself), in that order
+    /// as if they were the cells first .. first + depth: the row's bits are those of the chain from the root down to it
+    const uint32_t* const* tree = nullptr;
 };
 
 /// x: [T] rows of ld floats, q_a (q_rank values) then the latent's raw kLatent + kRope. q_out [T][q_rank]: q_a normed by

@@ -56,9 +56,19 @@ __global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, c
         const SegRow sg = tok.segs[k];
         const int p = (int) t - sg.row0;   // the token's row in its segment
         float* sh = sg.gdn + tok.hist_off;
+        if (sg.tree_parent != nullptr) {   // a tree: the taps are the node's ancestors, then the history's newest rows
+            int anc = p, gone = 0;
 #pragma unroll
-        for (int j = 0; j < 3; ++j)   // tap j is the segment's row p - 3 + j, or its history's row p + j before the segment
-            past[j] = p - 3 + j >= 0 ? x - (size_t) (3 - j) * tok.x : sh + (size_t) (p + j) * 3 * n;
+            for (int d = 1; d <= 3; ++d) {
+                if (anc >= 0) anc = sg.tree_parent[anc];
+                if (anc >= 0) past[3 - d] = x - (size_t) (p - anc) * tok.x;
+                else past[3 - d] = sh + (size_t) (2 - gone++) * 3 * n;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 3; ++j)   // tap j is the segment's row p - 3 + j, or its history's row p + j before the segment
+                past[j] = p - 3 + j >= 0 ? x - (size_t) (3 - j) * tok.x : sh + (size_t) (p + j) * 3 * n;
+        }
         if (sg.n == 1) own_hist = sh;
     }
 

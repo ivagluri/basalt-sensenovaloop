@@ -73,6 +73,8 @@ struct BatchTable {
 
 /// A KDA row's front (kernels::kda_front_rows): q, k, v and the decay ([h_v S] each), then a beta and a dot(q, k) a head.
 inline size_t kda_front_floats(const Geometry& g) { return 4 * (size_t) g.value_width() + 2 * (size_t) g.gdn_v_heads; }
+/// A KDA layer's state of one conversation, without its conv history: [h_v][S][S].
+inline size_t kda_state_floats(const Geometry& g) { return (size_t) g.gdn_v_heads * g.gdn_state * g.gdn_state; }
 /// A KDA row a session keeps until its commit (SessionState::kda_pend): its front and its raw q|k|v.
 inline size_t kda_pend_floats(const Geometry& g) { return kda_front_floats(g) + (size_t) g.conv_channels(); }
 
@@ -122,6 +124,8 @@ struct WindowScratch {
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
     float *kf = nullptr, *kb = nullptr;          // a KDA layer's decay projection rows [rows][h_v S] and raw betas [rows][h_v]
+    float* kda_snap = nullptr;                   // with a UBTree drafter: a tree window's KDA states its branches start from
+                                                 // ([Model::rows][h_v][S][S], the layer's in hand: kernels::kda_scan_segs)
     MlaScratch mla;                              // an MLA layer's rows
     // a window's GDN rows per layer until each session's commit ([layer][Model::rows][...]): a session's rows start at its
     // SessionState::rec_row (committed at ModelSession::decode_kept, before any other window runs)

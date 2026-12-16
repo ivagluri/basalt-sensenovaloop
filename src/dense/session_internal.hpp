@@ -182,6 +182,7 @@ private:
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
     Result commit_rows(int n, int T);
+    void compact_tree(const kernels::TreePath& tp, int64_t pos, cudaStream_t s);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);

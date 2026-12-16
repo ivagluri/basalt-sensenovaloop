@@ -112,6 +112,58 @@ def fixture(d: Path, edit=None, drop=()):
     return t
 
 
+def ubtree_fixture(d: Path, arch="Ling3UBTreeModel", rank=32, width=16):
+    """A one-layer UBTree drafter for the fixture: token MLPs that pick `width` embedding columns each."""
+    cfg = {"architectures": [arch], "hidden_size": H, "vocab_size": VOCAB, "num_hidden_layers": 1,
+           "layer_types": ["full_attention"], "max_position_embeddings": 131072, "num_attention_heads": 2,
+           "num_key_value_heads": 2, "head_dim": 64, "intermediate_size": FF, "rms_norm_eps": 1e-6,
+           "rope_parameters": {"rope_theta": 6000000}, "num_target_layers": LAYERS,
+           "dflash_config": {"target_layer_ids": [1, 3], "block_size": 16, "mask_token_id": 12},
+           "ubtree_config": {"token_factorizer": "target_embedding_mlp", "hidden_projection_type": "shared",
+                             "rank": rank, "candidate_k": 64}}
+    (d / "config.json").write_text(json.dumps(cfg))
+    t = {"fc.weight": bf(H, 2 * H), "hidden_norm.weight": bf(H), "norm.weight": bf(H),
+         "ubtree_selector.hidden_projection.weight": bf(rank, H)}
+    for k, shape in (("input_layernorm.weight", (H,)), ("post_attention_layernorm.weight", (H,)),
+                     ("self_attn.q_proj.weight", (128, H)), ("self_attn.k_proj.weight", (128, H)),
+                     ("self_attn.v_proj.weight", (128, H)), ("self_attn.o_proj.weight", (H, 128)),
+                     ("self_attn.q_norm.weight", (64,)), ("self_attn.k_norm.weight", (64,)),
+                     ("mlp.gate_proj.weight", (FF, H)), ("mlp.up_proj.weight", (FF, H)), ("mlp.down_proj.weight", (H, FF))):
+        t["layers.0." + k] = bf(*shape)
+    for role in ("predecessor", "successor"):
+        t[f"ubtree_selector.tied_token_factorizer.{role}_mlp.input_projection.weight"] = bf(width, H, seed=0.1)
+        t[f"ubtree_selector.tied_token_factorizer.{role}_mlp.output_projection.weight"] = bf(rank, width, seed=0.2)
+    for name in ("unary", "correction"):
+        t[f"ubtree_selector.depth_conditioner.{name}_log_scale"] = bf(15)
+    write_safetensors(d / "model.safetensors", t)
+
+
+class DrafterTest(unittest.TestCase):
+    def test_ubtree(self):
+        import checkpoint_qwen35 as Q
+        with tempfile.TemporaryDirectory() as tmp:
+            target, draft = Path(tmp) / "target", Path(tmp) / "draft"
+            target.mkdir()
+            draft.mkdir()
+            fixture(target)
+            ck = C.Checkpoint(target)
+            plan = P.Ling3Plan(ck)
+            ubtree_fixture(draft)
+            d = Q.Drafter(draft, ck, plan.layer_visits(), plan.EMBED, plan.UBTREE)
+            kv = d.kv(P.ARCH)
+            self.assertEqual(kv["ling3.dflash.target_layers"], [1, 3])
+            self.assertEqual(kv["ling3.dflash.selector_rank"], 32)
+            self.assertEqual(kv["ling3.dflash.sliding_window"], 131072)
+            self.assertEqual(kv["ling3.dflash.attention.head_count_kv"], 2)
+            self.assertEqual(d.tensors["dflash.selector.pred"].ne, [32, VOCAB])   # from the target's word embeddings
+            self.assertEqual(len(d.float_bytes("dflash.selector.succ")), VOCAB * 32 * 2)
+            self.assertIn("dflash.selector.unary_scale", d.tensors)
+            self.assertEqual(d.tensors["dflash.fc.1.weight"].ne, [H, H])
+            ubtree_fixture(draft, arch="Qwen3UBTreeModel")   # another model's drafter
+            with self.assertRaisesRegex(S.ConvertError, "this model's is Ling3UBTreeModel"):
+                Q.Drafter(draft, ck, plan.layer_visits(), plan.EMBED, plan.UBTREE)
+
+
 class PlanTest(unittest.TestCase):
     def plan(self, head=None, **kw):
         with tempfile.TemporaryDirectory() as tmp:

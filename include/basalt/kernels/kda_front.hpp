@@ -57,7 +57,8 @@ void kda_front_rows(const float* ext, const float* conv, const float* a, const f
 ///   segs  [n_segs], device memory        segment k's rows are row0 .. row0 + n - 1; the conv's 3 past positions before
 ///                                        its first are at `gdn + hist_off` floats (its state's history, oldest first)
 /// A one-row segment's history is moved on its row in place (its state is written in place too: kda_scan_segs); a
-/// longer segment's is left for its commit (kda_hist_shift).
+/// longer segment's is left for its commit (kda_hist_shift). A segment with a tree (SegRow::tree_parent) takes each
+/// node's past positions along its path: its parent, the parent's parent and so on, then the history's newest rows.
 void kda_front_segs(const float* x, const SegRow* segs, int n_segs, size_t hist_off, const float* conv, const float* a,
                     const float* dt, const float* a_neg, const float* b_raw, float* fronts, int rows, int n_heads, int hc,
                     cudaStream_t stream);

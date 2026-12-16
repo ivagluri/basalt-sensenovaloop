@@ -115,6 +115,8 @@ class Plan:
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
     V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
     DENSE = True                        # a dense FFN: the checkpoint has no experts
+    EMBED = "model.language_model.embed_tokens.weight"   # the BF16 token embedding (a UBTree drafter's token tables)
+    UBTREE = "Qwen3UBTreeModel"         # the UBTree drafter trained for this model (config architectures)
     def keys(self, ck: C.Checkpoint):
         """The checkpoint tensors this plan maps, in order."""
         return ck.order
@@ -693,10 +695,14 @@ class Drafter:
     target's final normed rows (target_feature_sources ending in final_postnorm), and its layers may attend the whole
     context (full_attention among layer_types)."""
 
-    def __init__(self, d, ck: C.Checkpoint, visits: int | None = None):
+    def __init__(self, d, ck: C.Checkpoint, visits: int | None = None, embed: str = Plan.EMBED, ubtree: str = Plan.UBTREE):
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
-        self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
+        arch = self.config.get("architectures") or [None]
+        if len(arch) == 1 and str(arch[0]).endswith("UBTreeModel") and arch[0] != ubtree:
+            raise S.ConvertError(f"{self.dir}: a {arch[0]} drafter; this model's is {ubtree}")
+        self.ubtree = arch == [ubtree]
+        self.embed = embed
         self.dspark = self.config.get("architectures") == ["Qwen3DSparkModel"]
         self.generated = {}
         if not self.ubtree and not self.dspark and self.config.get("architectures") != ["DFlash2DraftModel"]:
@@ -794,7 +800,7 @@ class Drafter:
         H, V, R = int(self.config["hidden_size"]), int(self.config["vocab_size"]), int(dc["selector_rank"])
         if read("ubtree_selector.hidden_projection.weight").shape != (R, H):
             raise S.ConvertError(f"{self.dir}: invalid UBTree hidden projection shape")
-        emb = "model.language_model.embed_tokens.weight"
+        emb = self.embed
         ck.need(emb, "BF16", [V, H])
         path, offset, _, _, _ = ck.t[emb]
         source = np.memmap(path, dtype="<u2", mode="r", offset=offset, shape=(V, H))
@@ -883,7 +889,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
         name = a.name or base.split("/")[-1] + " NVFP4"
         kv = plan.make_kv(name)
-        drafter = Drafter(a.drafter, ck, plan.layer_visits()) if getattr(a, "drafter", None) else None
+        drafter = Drafter(a.drafter, ck, plan.layer_visits(), plan.EMBED, plan.UBTREE) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv(plan.ARCH))
     except S.ConvertError as e:

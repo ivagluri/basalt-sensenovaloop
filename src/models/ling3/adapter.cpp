@@ -6,9 +6,11 @@
 //   - the pre-tokenizer is Qwen2's split (the checkpoint's tokenizer.json writes it with possessive quantifiers, which split
 //     the same text the same way); no NFC normaliser, as for the Qwen models
 //   - the routed experts where core::ExpertTier keeps them (the card, pinned RAM, a second card in gpu-mode peer)
-//   - one running request for now (the KDA layers' batch windows are not built yet); FP16 latent cells; no drafter yet
+//   - FP16 latent cells
+//   - drafting: inclusionAI's UBTree drafter when the pack carries it (dflash.*): a tree of --spec nodes a window
 #include "models/ling3/adapter.hpp"
 
+#include "basalt/core/model_file.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/ling3/meta.hpp"
 #include "models/qwen35/loaded.hpp"
@@ -66,20 +68,34 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return true; }
     // peer: a second card holds experts (the tier deals them); no layer split
     program::GpuModes gpu_modes() const override { return program::GpuModes{2, 0, 0}; }
-    int planned_spec(const program::CommonOptions& o) const override { return o.spec_given && o.spec >= 2 ? o.spec : 0; }
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        return has_drafter(o.model) ? kDraftSpec : 0;
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp16") {
             basalt::log::error("basalt ling3", "--kv %s: fp16 only (the latent attention's cells)", o.kv.c_str());
             return 2;
         }
-        // no drafter yet: --spec only sizes the windows a caller fills itself (basalt-bench's KLD gate verifies rows in windows)
+        // without a drafter --spec only sizes the windows a caller fills itself (basalt-bench's KLD gate verifies rows in
+        // windows); with the UBTree drafter it is the tree's nodes, the anchor among them
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
-            basalt::log::error("basalt ling3", "--spec %d: 0 to 16 rows a window (no drafter yet)", o.spec);
+            basalt::log::error("basalt ling3", "--spec %d: 0 (off) to 16 rows a window", o.spec);
             return 2;
         }
-        if (!o.spec_given) o.spec = 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? kDraftSpec : 0;
         return std::nullopt;
+    }
+
+private:
+    static constexpr int kDraftSpec = 8;   // the tree's nodes a window by default (16, the most: best on structured output)
+    static bool has_drafter(const std::string& path) {
+        core::ModelFile file;
+        std::string err;
+        if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
+        const core::Json* t = file.meta().get("tensors");
+        return t != nullptr && t->get("dflash.fc.0.weight") != nullptr;
     }
 };
 
