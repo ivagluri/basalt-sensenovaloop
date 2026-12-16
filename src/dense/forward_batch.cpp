@@ -69,6 +69,7 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
         attn_key,
         need_xn,
     };
+    if (m.g.kda_layers() > 0) key.push_back(max_n > 1 ? 1u : 0u);   // (segments of several rows keep them: batch_kda)
     if (m.g.mla_layers() > 0) key.push_back((uint64_t) batch_mla_cells(m, segs, S));   // (the latent attention's launches)
     return key;
 }
@@ -98,7 +99,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) g.layer_of(il)];
             run_layer(m, L, b.x, b.xs, b.hcoef, rows, s, [&] {
-                if (L.kind == Mixer::Kda) batch_kda(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, s);
+                if (L.kind == Mixer::Kda) batch_kda(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
                 else if (L.kind == Mixer::Mla)
                     batch_mla(m, L, m.attn_index[(size_t) il], segs[0].st->kq[(size_t) m.attn_index[(size_t) il]].cs, S, rows,
                               mla_cells, s);
@@ -144,6 +145,10 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos, segs[k].tree ? segs[k].tree->parent : nullptr};
         const size_t C = (size_t) m.g.conv_channels(), HV = (size_t) m.g.gdn_v_heads;
         if (m.n_gdn > 0) tab.sdst[k] = {b.rec_qkv + rows * C, b.rec_h + rows * C, b.rec_gate + rows * HV, b.rec_beta + rows * HV};
+        if (st.kda_pend) {   // KDA: a segment of several rows keeps them in its session's own store (batch_kda)
+            tab.sdst[k] = {st.kda_pend + (size_t) kWindow * kda_front_floats(m.g), st.kda_pend, nullptr, nullptr};
+            st.rec_own = T > 1;
+        }
         st.rec_row = rows;
         rows += T;
     }

@@ -371,7 +371,9 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         return (uint64_t) g.n_embd * (g.conv_taps - 1) * 4 + 256 + (uint64_t) kWindow * g.n_embd * 4 + 256;
     if (g.kinds[(size_t) il] == Mixer::Gdn || g.kinds[(size_t) il] == Mixer::Kda) {
         const uint64_t C = (uint64_t) g.conv_channels();
-        return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
+        // (KDA: and a batch window's rows of this session until its commit, SessionState::kda_pend)
+        const uint64_t pend = g.kinds[(size_t) il] == Mixer::Kda ? (uint64_t) kWindow * kda_pend_floats(g) * 4 + 256 : 0;
+        return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4 + pend;
     }
     return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
 }

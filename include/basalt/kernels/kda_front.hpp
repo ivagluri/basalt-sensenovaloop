@@ -62,6 +62,12 @@ void kda_front_segs(const float* x, const SegRow* segs, int n_segs, size_t hist_
                     const float* dt, const float* a_neg, const float* b_raw, float* fronts, int rows, int n_heads, int hc,
                     cudaStream_t stream);
 
+/// A batch window's segments of several rows kept for their commits: segment k's fronts (rows row0 .. row0 + n - 1 of
+/// `fronts`) to dst[k].h + off and its q|k|v rows (of `x`) to dst[k].qkv + off, row after row. One-row segments keep
+/// nothing (they are written in place).
+void kda_keep_segs(const SegRow* segs, const SegDst* dst, int n_segs, size_t off, const float* fronts, const float* x,
+                   int n_heads, int hc, cudaStream_t stream);
+
 /// A conv history `hist` [3][c] (oldest first) moved on `n` rows: the last 3 of [hist | rows [n][c]], in place.
 void kda_hist_shift(float* hist, const float* rows, int n, int c, cudaStream_t stream);
 
