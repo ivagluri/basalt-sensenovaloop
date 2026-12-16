@@ -6,7 +6,7 @@ llama.cpp's bailingmoe3 GGUF writes them, its routed experts as the dense stack'
                    (MLA), the others Kimi delta attention (KDA); attention.head_count_kv holds 1 for an MLA layer, 0 for
                    a KDA one (llama.cpp's schedule)
   KDA              attn_q / attn_k / attn_v [n_head * head_dim][H] (Q8_0), their causal convs ssm_conv1d_q / _k / _v
-                   (F32 [channels][taps]), the decay projection ssm_f and output gate ssm_g ([n_head * head_dim][H],
+                   (F32 [taps][channels], tap 0 the oldest: the KDA kernels' layout), the decay projection ssm_f and output gate ssm_g ([n_head * head_dim][H],
                    Q8_0), ssm_beta (BF16 [n_head][H]), ssm_a = -exp(A_log) and ssm_dt.bias (F32), the gated norm
                    ssm_norm (F32 [head_dim]) and ssm_out; the decay is gate_lower_bound * sigmoid(-ssm_a * (f + dt))
   MLA              attn_q_a [q_lora_rank][H], attn_q_a_norm, attn_q_b [n_head * (nope + rope)][q_lora_rank],
@@ -87,7 +87,8 @@ GLOBAL = {
     "model.norm.weight": ("output_norm.weight", "F32", "id"),
     "lm_head.weight": ("output.weight", "Q8", "id"),
 }
-METHODS = {"kb": "kv_b_proj's key rows of each head, transposed: [kv_lora_rank][nope] a head",
+METHODS = {"taps": "a depthwise conv's [channels][1][taps] as [taps][channels]",
+           "kb": "kv_b_proj's key rows of each head, transposed: [kv_lora_rank][nope] a head",
            "vb": "kv_b_proj's value rows of each head: [v][kv_lora_rank] a head"}
 
 
@@ -153,6 +154,9 @@ class Ling3Plan(M.MoePlan):
                 if ne[0] % 32:
                     raise S.ConvertError(f"{name}: rows of {ne[0]} values cannot be Q8_0")
                 self.tensors[name] = Q.Tensor(name, "Q8", src, how, ne)
+        for t in self.tensors.values():   # the convs tap-major: [taps][channels]
+            if t.how == "gconv":
+                t.how, t.ne = "taps", [t.ne[1], t.ne[0]]
         if self.ff % 64 or self.hidden % 64:
             raise S.ConvertError("NVFP4 expert rows must be whole 64-value blocks")
         mats = (self.ff, self.hidden), (self.ff, self.hidden), (self.hidden, self.ff)
@@ -213,8 +217,8 @@ class Ling3Plan(M.MoePlan):
         """A float tensor's values in the checkpoint's own head order (no GDN reorder: KDA heads are as stored)."""
         t = self.tensors[name]
         x = self.ck.values(t.src)
-        if t.how == "gconv":
-            x = x[:, 0, :]
+        if t.how == "taps":
+            x = x[:, 0, :].T
         elif t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
         elif t.how != "id":
