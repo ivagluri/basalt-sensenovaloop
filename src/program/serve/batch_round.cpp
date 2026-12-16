@@ -576,7 +576,11 @@ bool Runtime::batch_round() {
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
-    const bool spec = !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    // a round of one conversation of a model that asks for it: by its depth and what its request's drafts return
+    const bool solo_arm = n_act == 1 && !any_reading && !o.reproducible && slot_session(act[0]).solo_draft_arms();
+    if (solo_arm && bs[(size_t) act[0]].produced == 0) solo_spolicy.begin();
+    const bool spec = solo_arm ? solo_spolicy.draft(bs[(size_t) act[0]].p)
+                               : !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
@@ -757,6 +761,7 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (solo_arm) solo_spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

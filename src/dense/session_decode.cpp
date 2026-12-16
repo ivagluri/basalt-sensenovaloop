@@ -210,6 +210,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 // (no drafts, and a one-row window writes its state in place, so no state commit either)
 int Session::round_rows(int slots) const {
     if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
+    if (g_.kda_layers() > 0 && slots >= kKdaOneRowSlots) return slots;   // (Ling: drafts gain to 4 slots and lose from 8)
     return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 

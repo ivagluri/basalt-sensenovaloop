@@ -390,6 +390,93 @@ public:
     bool draft(int slots) { return first(slots); }
 };
 
+/// The same choice for a lone conversation of a model whose rounds are measured (ModelSession::measured_rounds). What a
+/// round costs follows the depth (a draft row that attends every cell costs more the longer the context) and is kept
+/// by the position's class: below 4,096, then each doubling to 65,536, then the rest. What a drafting round returns
+/// follows the text and is this request's alone (begin). The request drafts while its rounds' mean tokens times a plain
+/// round's time stay above a drafting round's time; below it the rounds run one row, and after a wait (longer the
+/// further the drafts were from paying, doubling with every try that fails) a few drafting rounds measure again. A
+/// round counts when the round before it made the same choice: its window is then of that choice's drafts.
+class SoloSpecPolicy {
+public:
+    /// A request begins: what its drafts return is not known.
+    void begin() {
+        mode_ = Mode::Draft;
+        tok_ = 0.0;
+        tok_n_ = left_ = since_ = fails_ = 0;
+        last_ = before_ = -1;
+    }
+    /// Whether the round at `pos` drafts.
+    bool draft(int64_t pos) {
+        k_ = 0;
+        while (k_ < kClasses - 1 && pos >= (int64_t) 4096 << k_) ++k_;
+        before_ = last_;
+        last_ = step() ? 1 : 0;
+        return last_ == 1;
+    }
+    /// The round gave `tokens` tokens in `ms`.
+    void observe(int tokens, double ms) {
+        if (last_ < 0 || last_ != before_ || tokens < 1 || ms <= 0.0) return;
+        const int arm = 1 - last_;
+        ms_[k_][arm] = n_[k_][arm] == 0 ? ms : ms_[k_][arm] + kCostRate * (ms - ms_[k_][arm]);
+        if (n_[k_][arm] < 1 << 20) ++n_[k_][arm];
+        if (last_ == 1) {
+            tok_ = tok_n_ < kSample ? (tok_ * tok_n_ + tokens) / (tok_n_ + 1) : tok_ + kTokRate * (tokens - tok_);
+            ++tok_n_;
+        }
+    }
+private:
+    enum class Mode { Draft, Cost, Plain, Probe };
+    static constexpr int kClasses = 6, kSample = 5, kCostRounds = 3, kWait = 64, kWaitMax = 1024;
+    static constexpr double kCostRate = 0.2, kTokRate = 0.04, kLeave = 0.9;
+    bool pays(double margin) const { return tok_ * ms_[k_][1] >= ms_[k_][0] * margin; }
+    bool plain() {   // one row from here, until the next try
+        const double r = ms_[k_][0] / (std::max(tok_, 1.0) * ms_[k_][1]);
+        wait_ = (int) std::clamp(kWait * r * r * (double) (1 << std::min(fails_, 3)), (double) kWait, (double) kWaitMax);
+        mode_ = Mode::Plain;
+        since_ = 0;
+        return false;
+    }
+    bool step() {
+        switch (mode_) {
+        case Mode::Draft:
+            if (tok_n_ < kSample || n_[k_][0] == 0) return true;
+            if (n_[k_][1] < 2) {   // a plain round's time at this depth is not known: a few of them
+                mode_ = Mode::Cost;
+                left_ = kCostRounds;
+                return false;
+            }
+            return pays(kLeave) ? true : plain();
+        case Mode::Cost:
+            if (--left_ > 0) return false;
+            mode_ = Mode::Draft;
+            return true;
+        case Mode::Plain:
+            if (++since_ < wait_) return false;
+            mode_ = Mode::Probe;
+            left_ = kSample + 1;
+            tok_n_ = 0;
+            tok_ = 0.0;
+            return true;
+        case Mode::Probe:
+            if (--left_ > 0) return true;
+            if (tok_n_ > 0 && pays(1.0)) {
+                mode_ = Mode::Draft;
+                fails_ = 0;
+                return true;
+            }
+            ++fails_;
+            return plain();
+        }
+        return true;
+    }
+    Mode mode_ = Mode::Draft;
+    double ms_[kClasses][2] = {};   ///< a round's time by depth class: drafting, plain
+    int n_[kClasses][2] = {};
+    double tok_ = 0.0;              ///< the tokens a drafting round of this request gives
+    int tok_n_ = 0, k_ = 0, left_ = 0, since_ = 0, wait_ = 0, fails_ = 0, last_ = -1, before_ = -1;
+};
+
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share

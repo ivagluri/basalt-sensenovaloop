@@ -174,7 +174,7 @@ bin/basalt serve models/Ling-3.0-tiny-NVFP4-UBTree.basalt
 ```
 
 The pack is 5.15 GiB (4.8 without `--drafter`); the conversion takes about 18 minutes on Linux. `--spec 0` turns
-drafting off, which is faster from four conversations at once.
+drafting off; the server stops drafting by itself deep in a long context and from 8 conversations at once.
 
 | | Prompt 4k | Prompt 16k | Decode conv / struct / prose |
 | --- | ---: | ---: | ---: |
@@ -265,7 +265,9 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   the drafter's prompt scratch. One change reaches every UBTree pack: a batch window now runs a draft as a tree only
   where its rows branch, as a lone window does. Before, a draft the session had turned into a chain (a tree that was
   nearly one path) still ran with the tree's masks in a batch window. LFM3, MiniCPM5, Nanbeige and SenseNova write the
-  same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run.
+  same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run. Serve gains a draft rule a
+  model opts into (`ModelSession::solo_draft_arms`, `SoloSpecPolicy` in `src/program/serve/batch_plan.hpp`): a lone
+  conversation drafts only while its drafts pay at its depth. Only Ling turns it on.
 
 ## Keeping up with Basalt
 

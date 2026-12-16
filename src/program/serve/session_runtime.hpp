@@ -202,6 +202,8 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
+    /// This model's lone conversation chooses between drafts and one row by what its rounds measured (SoloSpecPolicy).
+    bool solo_arms() const { return rt_.session().solo_draft_arms() && !runtime_.o.reproducible; }
     int64_t most_rows() const;
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
     void fill_drafts(int T, bool from_sfx);
@@ -244,6 +246,7 @@ public:
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (solo_arms() && !rt_.solo_spolicy.draft(p + a + 1)) return true;   // drafts do not pay at this depth: one row
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
