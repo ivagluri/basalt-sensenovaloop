@@ -21,6 +21,7 @@ void SessionRequest::decode_stats_begin() {
         adapt0_ = rt_.session().decode_adapt_stats();
     // the request begins: the baseline its expert counts are read against
     counts0_ = rt_.session().expert_counts();
+    rt_.solo_spolicy.begin();
     draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
     if (draft_log_ != nullptr) {
         std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
@@ -183,6 +184,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
+    if (solo_arms()) rt_.solo_spolicy.observe(a + 1, ms);
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);

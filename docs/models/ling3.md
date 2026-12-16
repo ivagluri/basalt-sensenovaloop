@@ -67,6 +67,15 @@ Qwen3.8's UBTree uses; what Ling adds is a tree through its two mixers:
   conversation.
 
 `--spec N` sets the tree's nodes a window: 8 by default with the drafter in the pack, 16 at most, 0 turns drafting off.
+Whether a window drafts is decided as it runs (`--reproducible` turns the first rule off: every window drafts):
+
+- One conversation: a draft row attends every cell, so drafts that pay on a short context lose on a long one. The
+  server keeps a round's time by depth (below 4,096 tokens, then each doubling) and, for each request, the tokens a
+  drafting round returns. It drafts while those tokens times a plain round's time pass a drafting round's time; below
+  that it runs one row, and tries a few drafting rounds again after a wait (64 to 1,024 rounds, longer the further the
+  drafts were from paying).
+- From 8 conversations at once every round takes one row a conversation, no drafts.
+
 Drafting writes the same greedy tokens as decoding without it (256 tokens on three prompts, at 16 nodes), and the kernel
 tests hold every node of a tree to the bits of its own chain (`kda_scan_parity`, `mla_latent_parity`). The drafter
 keeps its own keys and values for every position, 40 KiB a token, reserved per slot for the whole `--max-context`: a
@@ -84,6 +93,14 @@ the same card over inclusionAI's GGUFs (`-c 8192`, `/completion`).
 | this pack | 16,385 | 10,112 | 5,869 | 2,578 | 369 | 342 | 370 |
 | with UBTree, 8 nodes (default) | | 9,321 | | | 641 to 759 | 1,226 | 531 to 610 |
 | with UBTree, `--spec 16` | | | | | 556 to 766 | 1,767 | 436 to 444 |
+
+The same fixtures with `--seed 7` (the same text every run), and behind a 32,000-token prompt, on the drafter's pack:
+
+| t/s | conv | struct | prose | 32k deep: conv | struct | prose |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--spec 0` | 370 | 345 | 371 | 228 | 215 | 227 |
+| every window drafts (`--reproducible`) | 698 | 1,256 | 492 | 147 | 352 | 125 |
+| default | 691 | 1,257 | 493 | 214 | 352 | 218 |
 | llama.cpp Q8_0 | | | | | 228 to 239 | | |
 | llama.cpp Q4_K_M | | | | | 218 to 236 | | |
 
@@ -114,10 +131,9 @@ Long prompts, against a reference on the CPU in fp32 with the pack's own rounded
 
 - The 131,008-token prompt and its 64 tokens fill the context to its last position (131,071). With the drafter the
   tokens at 32,704 and 131,008 are the same as without it and as the plain pack's.
-- Drafting at depth costs more than it returns on this text: at 32,704 a token alone takes 4.3 ms, a window of 4 rows
-  10.0 ms and of 8 rows 17.6 ms (each row attends every cell), plus 3.5 ms for the draft. 32 tokens took 136 ms
-  without drafts, 161 ms at 4 nodes and 211 ms at 8, with 53% and 32% of the drafts accepted. It is not turned off by
-  depth.
+- A draft row costs more at depth: at 32,704 a token alone takes 4.3 ms, a window of 4 rows 10.0 ms and of 8 rows
+  17.6 ms (each row attends every cell), plus 3.5 ms for the draft. The server stops drafting where that does not pay
+  (the table above): 4 to 6% below `--spec 0` on text whose drafts lose, for the rounds that find it out.
 
 Quality against the BF16 checkpoint, on the [quality suite](../precision/quality-suite.md) (417 conversations,
 198,581 assistant rows; the reference from vLLM 0.35.0 on the checkpoint at `9a98e35f`, 4 GB of it offloaded to the CPU;
@@ -152,12 +168,13 @@ drafter's pack):
 
 | slots | 1 | 2 | 4 | 8 | 16 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tok/s together, UBTree (8 nodes) | 663 | 985 | 955 | 1,213 | 1,353 |
+| tok/s together, UBTree (8 nodes) | 677 | 987 | 955 | 1,266 | 1,614 |
 | tok/s together, `--spec 0` | 354 | 626 | 962 | 1,370 | 1,765 |
 
-- Drafting pays for one or two conversations; from four on `--spec 0` is faster, by 30% at 16. Every row of a window
-  moves a KDA state for each head, so a draft row costs what another conversation's row does. The engine does not turn
-  drafting off by itself there.
+- Drafting pays for one or two conversations and is even at four. Every row of a window moves a KDA state for each
+  head, so a draft row costs what another conversation's row does: from 8 conversations a round takes one row each.
+  What is left below `--spec 0` there (8% at 8 and 9% at 16) is the drafter's upkeep, its keys and values for every
+  row, which goes on so that drafting can resume. Drafting through 8 and 16 gave 1,213 and 1,353.
 - Every slot's tokens equal its run alone at 8 and at 16 nodes, and the batch and mixed-step checks pass with the
   drafter (224 and 40 windows).
 - One slot's 354 without drafts is 371 in other runs of the same command; the cause of the spread was not looked for.
@@ -191,9 +208,11 @@ card's row: one run):
 
 - A per-layer profile of a many-slot step (the estimate above is not measured).
 - A reference at the full context (the CPU one needs more RAM than the machine has).
-- Drafting at depth: a draft row costs a full pass over the cells, so drafts lose at 32k on ordinary text.
-- Drafting with four conversations or more: slower than without, and still on. Not looked into: fewer draft rows a
-  slot there, or none.
+- With 8 conversations or more the drafter's pack is 8 to 9% slower than with `--spec 0`: the drafter's context is
+  kept up without drafting.
+- The engine's measured round policy (`measured_rounds`) is off for Ling: it cuts a round into several windows, and a
+  session other than the first then loses a one-row window's state row to another session's window (with the KV pool
+  only the first session has the second state buffer). It was also slower at 4 and 8 conversations.
 - The drafter's memory: 40 KiB a token a slot, reserved for the whole context (5.1 GiB at 131,072). Not tried: its
   cells in the pool beside the target's, or a quantized format.
 - For a short prompt the KDA layers are now the largest share of the time.

@@ -71,6 +71,9 @@ public:
     int batch_rows() const override { return m_.rows; }
     Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
+    // a KDA model's draft row moves a state a head, and its latent rows attend every cell: a lone conversation drafts
+    // while its drafts pay at its depth, and from kKdaOneRowSlots conversations a round takes one row a slot
+    bool solo_draft_arms() const override { return g_.kda_layers() > 0 && m_.o.drafter == Drafter::Block; }
 
 protected:
     // ---- several sessions' windows as one batch, on model/batch_driver.hpp: each session is settled (its commit on its side
@@ -196,6 +199,7 @@ private:
 
     static constexpr int kHistoryCap = 4096;
     static constexpr int kOneRowSlots = 16;
+    static constexpr int kKdaOneRowSlots = 8;
     static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
     Model& m_;
     const Geometry& g_;

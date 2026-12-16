@@ -238,6 +238,10 @@ public:
     /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
     /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
+    /// True: a lone conversation's rounds choose between drafting and one row by what they measured, a round's time by
+    /// the conversation's depth and the drafts' return by the request (serve's SoloSpecPolicy). For a model whose draft
+    /// rows cost more the deeper the context, so that drafts that pay on a short one lose on a long one.
+    virtual bool solo_draft_arms() const { return false; }
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows() const { return false; }
