@@ -131,8 +131,10 @@ Long prompts, against a reference on the CPU in fp32 with the pack's own rounded
 | ---: | ---: | --- |
 | 32,704 | 5.1 s | 11 tokens, then a near-tie (logits 25.19 and 25.17); with its token given, the other 18 to the end |
 | 80,000 | 35.2 s | 11 tokens, then the same near-tie (25.31 and 25.28); with its token given, the other 21 to the end |
-| 131,008 | 94.6 s | no reference: it needs more than the machine's 62 GB of RAM |
+| 131,008 | 94.7 s | all 33 tokens to the end of the answer, with the drafter and without |
 
+- The reference at 131,008 took 2 h 13 min on 12 cores, its routed experts' weights in a file mapped into memory (the
+  same values) so that the prompt's cache fits the machine's 62 GB.
 - The 131,008-token prompt and its 64 tokens fill the context to its last position (131,071). With the drafter the
   tokens at 32,704 and 131,008 are the same as without it and as the plain pack's.
 - A draft row costs more at depth: at 32,704 a token alone takes 4.3 ms, a window of 4 rows 10.0 ms and of 8 rows
@@ -213,7 +215,6 @@ card's row: one run):
 ## Open
 
 - A per-layer profile of a many-slot step (the estimate above is not measured).
-- A reference at the full context (the CPU one needs more RAM than the machine has).
 - With 8 conversations or more the drafter's pack is 4% slower than with `--spec 0`: the drafter's features are
   computed for every row without drafting.
 - The engine's measured round policy (`measured_rounds`) is off for Ling: it cuts a round into several windows, and a
