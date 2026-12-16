@@ -22,7 +22,8 @@ if not os.path.isfile(args.corpus): ap.error(f"{args.corpus}: no such corpus fil
 corpus, out, limit, MODEL_DIR = args.corpus, args.out, args.limit, args.model
 CUM_STOP, CAP = 1 - 1e-6, 256
 FAMILY = chat_family(MODEL_DIR)
-tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=FAMILY == "qwen4")  # Qwen4's tokenizer is the checkpoint's own code
+REMOTE = FAMILY in ("qwen4", "ling3")  # the checkpoint's own tokenizer (Qwen4) or config class (Ling 3): see gen.py
+tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=REMOTE)
 roles_of = chat_roles(FAMILY, tok)
 recs = [json.loads(l) for l in open(corpus)][:limit]
 for r in recs:
@@ -32,7 +33,7 @@ for r in recs:
 import vllm
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
-if FAMILY == "qwen4": _kw["trust_remote_code"] = True
+if REMOTE: _kw["trust_remote_code"] = True
 llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=64, gpu_memory_utilization=0.92,
           max_num_batched_tokens=4096, enable_prefix_caching=False, max_logprobs=CAP, seed=0, **_kw)
 sp = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=CAP, detokenize=False)

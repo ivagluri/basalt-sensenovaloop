@@ -1,4 +1,4 @@
-"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4),
+"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4, Ling 3),
 reference-file IO."""
 import json, os
 import numpy as np
@@ -58,11 +58,11 @@ def token_roles(ids, S, model_id):
 
 
 def chat_family(model_dir):
-    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4" or "qwen4"."""
+    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4", "qwen4" or "ling3" (bailing_hybrid)."""
     mt = json.load(open(os.path.join(model_dir, "config.json"))).get("model_type", "")
-    for fam in ("gemma4", "qwen4"):
-        if mt.startswith(fam): return fam
-    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4 and Qwen4 do)")
+    for fam, prefix in (("gemma4", "gemma4"), ("qwen4", "qwen4"), ("ling3", "bailing")):
+        if mt.startswith(prefix): return fam
+    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4, Qwen4 and Ling 3 do)")
 
 
 def qwen4_special_ids(tok):
@@ -75,19 +75,25 @@ def qwen4_roles(ids, S, assistant_id):
     block ("<think></think>" with thinking off) up to and including "<|im_end|>"; a tool call ("<tool_call>" ...
     "</tool_call>") is generated text and the "<|im_end|>" after it is the stop that hands over to the tool. Tool results are
     their own "<|im_start|>tool" turn, role 2 like the system and user turns and the newline after each "<|im_end|>"."""
+    return turn_roles(ids, [S["<|im_start|>"], assistant_id], 1, S["<think>"], S["</think>"], S["<|im_end|>"])
+
+
+def turn_roles(ids, head, skip, think, think_end, end):
+    """Role per token for a markup whose assistant turn is the ids `head`, `skip` more tokens, an optional prefilled
+    think block (`think` to `think_end`) and then the generated text up to and including `end`."""
     roles = np.full(len(ids), ROLE_OTHER, dtype=np.uint8)
-    i, n = 0, len(ids)
+    i, n, h = 0, len(ids), len(head)
     while i < n:
-        if ids[i] == S["<|im_start|>"] and i + 1 < n and ids[i + 1] == assistant_id:
-            j = i + 3  # role name and newline
-            if j < n and ids[j] == S["<think>"]:
-                while j < n and ids[j] != S["</think>"]:
+        if ids[i] == head[0] and list(ids[i:i + h]) == head:
+            j = i + h + skip
+            if j < n and ids[j] == think:
+                while j < n and ids[j] != think_end:
                     j += 1
                 j += 1
             while j < n:
                 roles[j] = ROLE_ASSISTANT
                 j += 1
-                if ids[j - 1] == S["<|im_end|>"]:
+                if ids[j - 1] == end:
                     break
             i = j
             continue
@@ -95,8 +101,26 @@ def qwen4_roles(ids, S, assistant_id):
     return roles
 
 
+LING3_ASSISTANT = "<role>ASSISTANT</role>\n"  # every assistant turn opens with this and a think block
+
+
+def ling3_special_ids(tok):
+    n = ["<|role_end|>", "<think>", "</think>", "<tool_call>"]
+    return {k: tok.convert_tokens_to_ids(k) for k in n}
+
+
+def ling3_roles(ids, S, head):
+    """Role per token for Ling 3's template. Assistant span: after "<role>ASSISTANT</role>\n" (the ids `head`) and the
+    prefilled "<think></think>" (thinking off) up to and including "<|role_end|>"; a tool call is generated text and the
+    "<|role_end|>" after it hands over to the tool. Tool results are an OBSERVATION turn, role 2 like SYSTEM and HUMAN."""
+    return turn_roles(ids, head, 0, S["<think>"], S["</think>"], S["<|role_end|>"])
+
+
 def chat_roles(family, tok):
-    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4)."""
+    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4, ling3_roles for Ling 3)."""
+    if family == "ling3":
+        S, head = ling3_special_ids(tok), tok.encode(LING3_ASSISTANT, add_special_tokens=False)
+        return lambda ids: ling3_roles(ids, S, head)
     if family == "qwen4":
         S, aid = qwen4_special_ids(tok), tok.tokenize_segment("assistant")[0]
         return lambda ids: qwen4_roles(ids, S, aid)
