@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
         {"SenseNova-Loop-9B", "sensenova_loop", "sensenova_loop", 32, 4096, -1, ""}, {"LFM3-VL-2B", "lfm3", "lfm3", 24, 2048, -1, ""},
         {"Nanbeige4-3B", "nanbeige", "nanbeige", 22, 3072, -1, ""},
         {"MiniCPM5-15B-A2.5B", "minicpm5_moe", "minicpm5_moe", 28, 2048, 160, ""},
+        {"Ling-3.0-tiny", "ling3", "ling3", 24, 1536, 128, ""},
         {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, ""},         {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, ""},
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},

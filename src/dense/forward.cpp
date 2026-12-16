@@ -10,6 +10,12 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     if (m.n_conv > 0)   // the short convolutions' histories after the kept rows
         kernels::short_conv_commit(st.conv, st.conv_pend, n, g.n_embd, g.conv_taps, m.n_conv, st.conv_floats,
                                    (size_t) kWindow * g.n_embd, s);
+    if (m.n_gdn > 0 && m.g.kda_layers() > 0) {   // KDA: the fronts replayed (no batch window writes a KDA state in place)
+        commit_kda(m, st, n, s);
+        if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
+        else cudaStreamSynchronize(s);
+        return;
+    }
     if (m.n_gdn == 0) {
         if (m.n_conv > 0) {
             if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
@@ -54,7 +60,9 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) g.layer_of(il)];
         run_layer(m, L, b.x, b.xs, b.hcoef, T, s, [&] {
-            if (L.kind == Mixer::Gdn) {
+            if (L.kind == Mixer::Kda) {
+                win_kda(m, st, L, m.gdn_index[(size_t) il], T, s);
+            } else if (L.kind == Mixer::Gdn) {
                 win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
             } else if (L.kind == Mixer::ShortConv) {
                 win_conv(m, st, L, m.conv_index[(size_t) il], T, s);

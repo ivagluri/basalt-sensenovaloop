@@ -207,7 +207,8 @@ bool decode_planes(Model& m, std::string& err) {
         l.type = kTypeQ8P;
     };
     auto layer = [&](Layer& L) {
-        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
+        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.f, &L.q, &L.k, &L.v, &L.o, &L.mla.qkv_a, &L.mla.q_b, &L.gate, &L.up, &L.down})
+            conv(*l);   // (an MLA layer's k_b and v_b stay Q8_0 blocks: the head-wise latent products read them)
     };
     for (Layer& L : m.wd.layers) layer(L);
     if (m.o.decode_planes) conv(m.wd.head);

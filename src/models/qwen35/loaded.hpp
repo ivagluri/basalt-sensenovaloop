@@ -85,6 +85,11 @@ private:
     const float* floats(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err);
     const uint16_t* bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err);
     bool linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err);
+    /// Q8_0 matrices of `cols` columns stacked row-wise into one (each `bases[i]`.weight `rows[i]` rows): one product reads them.
+    bool linear_rows(const GgufFile& gg, const std::vector<std::string>& bases, const std::vector<int64_t>& rows, int64_t cols,
+                     dense::Linear& l, std::string& err);
+    /// F32 tensors of `elems` values each, back to back in one buffer.
+    const float* floats_rows(const GgufFile& gg, const std::vector<std::string>& names, int64_t elems, std::string& err);
 
     model::ModelDesc desc_;
     dense::ModelPtr model_;

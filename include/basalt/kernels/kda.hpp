@@ -36,7 +36,8 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
 /// `state`) also gets the state as it stood after the first token: the state a drafted window falls back to when the
 /// engine keeps only that token. A non-null `src` (the layout of `state`) is the state the run starts from instead of
 /// `state`, which is then only written: a window read from a committed state that it must leave as it was. `state`
-/// null: the state after the run is not written at all (the run's reads only; `src` then required).
+/// null: the state after the run is not written at all (the run's reads only; `src` then required). `out` null: no reads are
+/// written (a commit's replay of rows already read).
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
               cudaStream_t stream, float* first = nullptr, const float* src = nullptr);
 

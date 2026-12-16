@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restri
         const float u = b * (v - acc_v);
 #pragma unroll
         for (int j = 0; j < DK; ++j) row[j] = fmaf(sk[j], u, row[j] * sg[j]);
-        out[(size_t) t * nv + (size_t) head * dv + r0 + tid] = acc_o + u * dotqk;
+        if (out != nullptr) out[(size_t) t * nv + (size_t) head * dv + r0 + tid] = acc_o + u * dotqk;
         if (t == 0 && first != nullptr) {
             float* fs = first + ((size_t) head * dv + r0 + tid) * DK;
 #pragma unroll

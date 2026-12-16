@@ -37,7 +37,9 @@ constexpr int window_rows(int sessions) {
            kernels::wgemm::kRows;
 }
 
-enum class Mixer { Gdn, Attention, ShortConv };
+/// Kda: Kimi delta attention (the gated delta rule with a decay per key channel), its state in a GDN slot; Mla: multi-head
+/// latent attention, absorbed (one latent row of kv_lora_rank + rope values a cell, no V), a sigmoid gate per head.
+enum class Mixer { Gdn, Attention, ShortConv, Kda, Mla };
 
 /// One projection: `rows` outputs of `cols` inputs, ggml blocks of `type` (Q8_0 8, NVFP4 40, F8_E4M3 44: one E4M3 code
 /// per value, rows of `cols` bytes) on the device; `scale` an NVFP4 or F8 matrix's fp32 tensor scale (device), null for 1.
@@ -62,6 +64,18 @@ struct Layer {
     // attention: q gives [query | gate] per head
     Linear q, k, v, o;
     const float *q_norm = nullptr, *k_norm = nullptr;
+    // Kimi delta attention (Mixer::Kda): qkv [q | k | v] [3 h_v S][n_embd], f the per-channel decay projection [h_v S][n_embd],
+    // z the output gate's [h_v S][n_embd], out; w_ab the beta rows alone (bf16 [h_v][n_embd]); dt [h_v S]; ssm_a -exp(A_log)
+    // [h_v]; conv the causal convs tap-major [3][conv][h_v S] (q, k, v); gamma the gated norm's [S]
+    Linear f;
+    // multi-head latent attention (Mixer::Mla): qkv_a [q_rank | kv_rank + rope][n_embd] (the query's and the latent's down
+    // projections), their norms, q_b [n_head (nope + rope)][q_rank], k_b [n_head][kv_rank][nope] and v_b [n_head][v][kv_rank]
+    // (the absorbed key and value maps), gate bf16 [n_head][n_embd] (one sigmoid a head on its output); o the output
+    struct Mla {
+        Linear qkv_a, q_b, k_b, v_b;
+        const float *q_a_norm = nullptr, *kv_a_norm = nullptr;
+        const uint16_t* gate = nullptr;
+    } mla;
     // gated short convolution (Mixer::ShortConv): qkv the input projection [3 n_embd][n_embd] giving B, C, x; conv the
     // depthwise causal kernel [n_embd][Geometry::conv_taps] (fp32); out the output projection: out(C * conv(B * x))
     /// Sandwich norms: the mixer's and the FFN's output RMS-normed before it joins the residual (null: added as it is).
@@ -151,6 +165,9 @@ struct Geometry {
     /// Either way the weights are then times moe_scale.
     bool moe_sigmoid = false;
     float moe_scale = 1.0f;
+    /// Group-limited routing (sigmoid router): the experts in moe_groups contiguous groups, a group scored by the sum of its two
+    /// best biased scores, the best moe_groups_used groups' experts alone eligible. 1 and 1: every expert.
+    int moe_groups = 1, moe_groups_used = 1;
     /// The shared expert is gated by a sigmoid of its own router row (false: added as it is, the router then E rows).
     bool moe_shared_gate = true;
     /// The shared expert's width (0: n_ff); n_ff is then the dense layers' FFN, the widest.
@@ -174,6 +191,13 @@ struct Geometry {
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
+    /// Mixer::Kda: its state in the GDN fields (gdn_state the head width, gdn_k_heads == gdn_v_heads, gdn_conv taps), the decay
+    /// lower_bound * sigmoid(-ssm_a (f + dt)).
+    float kda_lower_bound = 0.0f;
+    /// Mixer::Mla: the query's low rank (0: none), the latent's rank, each head's unrotated and rotated query/key dims and its
+    /// value dims; the rotary (theta, mla_rope dims) turns pairs (2i, 2i + 1).
+    int mla_q_rank = 0, mla_kv_rank = 0, mla_nope = 0, mla_rope = 0, mla_v = 0;
+    float mla_theta = 0.0f;
     std::vector<Mixer> kinds;            ///< per layer visit
     /// A looped model: per layer visit (the layers a token runs through, in order; n_layers of them) the stored layer whose
     /// weights it runs (Weights::layers holds the stored layers).  Each visit keeps its own cells and recurrent state.
@@ -209,6 +233,13 @@ struct Geometry {
     int gdn_layers() const;
     int attn_layers() const;
     int short_conv_layers() const;
+    int kda_layers() const;
+    int mla_layers() const;
+    /// The layers whose state is a GDN slot (GDN or KDA) and those with per-position cells (attention or MLA).
+    int recurrent_layers() const { return gdn_layers() + kda_layers(); }
+    int cell_layers() const { return attn_layers() + mla_layers(); }
+    /// An MLA cell's values: the normed latent, then its rotated key dims (FP16).
+    int mla_row() const { return mla_kv_rank + mla_rope; }
     /// Attention runs on the windowed kernels (gqa_window_attn_segs): heads other than 256 wide, or sliding windows.
     bool attn_windowed() const;
     int conv_channels() const { return 2 * gdn_k_heads * gdn_state + gdn_v_heads * gdn_state; }

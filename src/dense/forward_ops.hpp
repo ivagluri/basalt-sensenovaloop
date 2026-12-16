@@ -7,6 +7,9 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/kda.hpp"
+#include "basalt/kernels/kda_front.hpp"
+#include "basalt/kernels/kda_norm.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/short_conv.hpp"
@@ -367,6 +370,45 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+}
+
+// A KDA layer's window (Mixer::Kda): q|k|v, the decay and the gate in one product; the raw betas from the bf16 rows; the
+// fronts (conv from the slot's 3 past rows, the l2 norms, the bounded decay, sigmoid beta) kept for the commit; the delta
+// rule over the window's rows from the committed state, which it leaves alone (a one-row window writes the state and conv
+// history after its row into the other buffer, gdn_alt, as GDN's does); the sigmoid-gated norm; the output product.
+// A KDA slot: the state [h_v][S][S] (value-major rows, kernels/kda.hpp), then the conv history [3][C] (q|k|v, oldest first).
+static inline void win_kda(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int H = g.n_embd, C = g.conv_channels(), VD = g.value_width(), HV = g.gdn_v_heads, S = g.gdn_state;
+    const size_t hist_at = (size_t) HV * S * S;
+    float* state = st.gdn + (size_t) gi * st.gdn_floats;
+    float* ext = b.rec_qkv + (size_t) gi * (m.rows + 3) * C;   // the conv's 3 past rows, then the window's raw q|k|v
+    float* fr = b.rec_h + (size_t) gi * m.rows * kda_front_floats(g);
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
+    cudaMemcpyAsync(ext, state + hist_at, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, ext + (size_t) 3 * C}, {&L.f, b.kf}, {&L.z, b.z}}, T, s);
+    kernels::bf16_rows_dot(b.xn, L.w_ab, b.kb, T, HV, H, s);
+    kernels::kda_front_rows(ext, L.conv, b.kf, L.dt, L.ssm_a, b.kb, fr, T, HV, S, s);
+    float* alt = T == 1 && st.gdn_alt ? st.gdn_alt + (size_t) gi * st.gdn_floats : nullptr;
+    kernels::kda_scan(alt, fr, b.y, T, HV, S, S, s, nullptr, state);
+    if (alt) cudaMemcpyAsync(alt + hist_at, ext + C, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    kernels::kda_norm(b.y, b.z, L.gamma, b.y, T * HV, S, g.eps, s);
+    prod_add(m, L.out, wact(m, b.y, L.out.type, VD, T, s), b.x, T, s);
+}
+
+/// A KDA window's commit of its first n rows into the slot: the delta rule replayed in place from the fronts the window
+/// kept, the conv history the last 3 of [history | its q|k|v rows 0 .. n-1].
+static inline void commit_kda(Model& m, SessionState& st, int n, cudaStream_t s) {
+    const Geometry& g = m.g;
+    const WindowScratch& b = m.ws;
+    const int C = g.conv_channels(), HV = g.gdn_v_heads, S = g.gdn_state;
+    for (int gi = 0; gi < m.n_gdn; ++gi) {
+        float* state = st.gdn + (size_t) gi * st.gdn_floats;
+        const float* ext = b.rec_qkv + (size_t) gi * (m.rows + 3) * C;
+        kernels::kda_scan(state, b.rec_h + (size_t) gi * m.rows * kda_front_floats(g), nullptr, n, HV, S, S, s);
+        cudaMemcpyAsync(state + (size_t) HV * S * S, ext + (size_t) n * C, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    }
 }
 
 // ---- sandwich norms (decode windows; the short convolutions and windowed attention: forward_ops_windowed.hpp)
@@ -734,6 +776,30 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
     chunk_residual(m, L.out, b.yn, VD, T, s);
 }
 
+
+// A KDA layer's prompt chunk: as its window, the delta rule run in place over the chunk's rows and the conv history moved
+// to the chunk's last 3 rows.
+static inline void chunk_kda(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd, C = g.conv_channels(), VD = g.value_width(), HV = g.gdn_v_heads, S = g.gdn_state;
+    float* state = st.gdn + (size_t) gi * st.gdn_floats;
+    float* hist = state + (size_t) HV * S * S;
+    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    cudaMemcpyAsync(b.kext, hist, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    chunk_act(m, b.xn, L.qkv.type, H, T, s);
+    gemm(m, L.qkv, b.kext + (size_t) 3 * C, T, s);
+    if (L.f.type != L.qkv.type) chunk_act(m, b.xn, L.f.type, H, T, s);
+    gemm(m, L.f, b.kf, T, s);
+    if (L.z.type != L.f.type) chunk_act(m, b.xn, L.z.type, H, T, s);
+    gemm(m, L.z, b.z, T, s);
+    kernels::bf16_rows_dot(b.xn, L.w_ab, b.kb, T, HV, H, s);
+    kernels::kda_front_rows(b.kext, L.conv, b.kf, L.dt, L.ssm_a, b.kb, b.kfr, T, HV, S, s);
+    kernels::kda_scan(state, b.kfr, b.y, T, HV, S, S, s);
+    cudaMemcpyAsync(hist, b.kext + (size_t) T * C, (size_t) 3 * C * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    kernels::kda_norm(b.y, b.z, L.gamma, b.y, T * HV, S, g.eps, s);
+    chunk_residual(m, L.out, b.y, VD, T, s);
+}
 
 // ---- sandwich norms (prompt chunks)
 
