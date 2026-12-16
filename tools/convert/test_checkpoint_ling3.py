@@ -72,7 +72,7 @@ def fixture(d: Path, edit=None, drop=()):
         if (l + 1) % 4:   # KDA
             t.update({a + "q_proj.weight": bf(C_, H), a + "k_proj.weight": bf(C_, H), a + "v_proj.weight": bf(C_, H),
                       a + "q_conv1d.weight": bf(C_, 1, 4), a + "k_conv1d.weight": bf(C_, 1, 4),
-                      a + "v_conv1d.weight": bf(C_, 1, 4), a + "f_proj.weight": bf(C_, H), a + "g_proj.weight": bf(C_, H),
+                      a + "v_conv1d.weight": bf(C_, 1, 4, seed=0.21), a + "f_proj.weight": bf(C_, H), a + "g_proj.weight": bf(C_, H),
                       a + "b_proj.weight": bf(NHEAD, H), a + "A_log": ("F32", [NHEAD], np.log(np.arange(1, NHEAD + 1, dtype="<f4")).astype("<f4").tobytes()),
                       a + "dt_bias": ("F32", [C_], bytes(4 * C_)), a + "o_norm.weight": bf(HD), a + "o_proj.weight": bf(H, C_)})
         else:             # MLA
@@ -133,7 +133,8 @@ class PlanTest(unittest.TestCase):
         for l in (0, 1, 2):   # KDA
             self.assertEqual(t[f"blk.{l}.attn_q.weight"].ne, [H, NHEAD * HD])
             self.assertEqual((t[f"blk.{l}.ssm_conv1d_k.weight"].type_name, t[f"blk.{l}.ssm_conv1d_k.weight"].ne),
-                             ("F32", [4, NHEAD * HD]))
+                             ("F32", [NHEAD * HD, 4]))
+            self.assertEqual(t[f"blk.{l}.ssm_conv1d_k.weight"].how, "taps")
             self.assertEqual((t[f"blk.{l}.ssm_a"].how, t[f"blk.{l}.ssm_beta.weight"].type_name), ("negexp", "BF16"))
             self.assertEqual(t[f"blk.{l}.ssm_g.weight"].src, f"model.layers.{l}.kda.g_proj.weight")
             self.assertNotIn(f"blk.{l}.attn_gate.weight", t)
@@ -256,6 +257,11 @@ class PackTest(unittest.TestCase):
         for h in range(NHEAD):
             np.testing.assert_allclose(kb[h], x[h, :NOPE].T, atol=np.abs(x).max() / 100)
             np.testing.assert_allclose(vb[h], x[h, NOPE:], atol=np.abs(x).max() / 100)
+
+    def test_conv_taps(self):
+        T, raw = self.tensor("blk.1.ssm_conv1d_v.weight")
+        want = bf_values(self.src["model.layers.1.attention.v_conv1d.weight"])[:, 0, :].T
+        np.testing.assert_array_equal(raw.view("<f4").reshape(4, NHEAD * HD), want)
 
     def test_ssm_a(self):
         T, raw = self.tensor("blk.1.ssm_a")
