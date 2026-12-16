@@ -127,6 +127,11 @@ target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the prompt GDN kernels at each value-head count (48, 32) against a double-precision CPU reference
+add_executable(kda_scan_parity tests/kernels/kda_scan_parity.cpp)
+target_link_libraries(kda_scan_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kda_scan_parity COMMAND kda_scan_parity)
+set_tests_properties(kda_scan_parity PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(gdn_heads_parity tests/kernels/gdn_heads_parity.cpp)
 target_link_libraries(gdn_heads_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_heads_parity COMMAND gdn_heads_parity)

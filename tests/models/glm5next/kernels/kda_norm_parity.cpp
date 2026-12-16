@@ -2,7 +2,7 @@
 // oracle: per lane the q-major fmaf chain of squares, the shfl_down butterfly, the fp32 scale and gate. The model's
 // head is 128 wide (ssm_norm[128], eps attention.layer_norm_rms_epsilon); 192 runs as the asymmetric canary, 16 as
 // the under-a-warp one - the launcher must still start for a row narrower than 32 channels.
-#include "models/glm5next/kernels/kda_norm.hpp"
+#include "basalt/kernels/kda_norm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -81,7 +81,7 @@ int main() {
         cudaMemcpy(d_z, z.data(), n * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_w, w.data(), hd * 4, cudaMemcpyHostToDevice);
 
-        basalt::models::glm5next::kda_norm(d_o, d_z, d_w, d_out, kRows, hd, kEps, 0);
+        basalt::kernels::kda_norm(d_o, d_z, d_w, d_out, kRows, hd, kEps, 0);
         check(cudaGetLastError() == cudaSuccess, "norm launches");
         check(cudaDeviceSynchronize() == cudaSuccess, "norm runs");
         cudaMemcpy(out_gpu.data(), d_out, n * 4, cudaMemcpyDeviceToHost);
@@ -126,7 +126,7 @@ int main() {
         float* d_one = d_alloc((size_t) hd * 4);
         std::vector<float> one(hd);
         for (int r = 0; r < kRows; ++r) {
-            basalt::models::glm5next::kda_norm(d_o + (size_t) r * hd, d_z + (size_t) r * hd, d_w, d_one, 1, hd, kEps,
+            basalt::kernels::kda_norm(d_o + (size_t) r * hd, d_z + (size_t) r * hd, d_w, d_one, 1, hd, kEps,
                                                0);
             if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
                 check(false, "a lone row runs");

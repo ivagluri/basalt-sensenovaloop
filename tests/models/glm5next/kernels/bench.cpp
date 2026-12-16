@@ -10,9 +10,9 @@
 #include "models/glm5next/kernels/head_transpose.hpp"
 #include "models/glm5next/kernels/idx_score.hpp"
 #include "models/glm5next/kernels/idx_select.hpp"
-#include "models/glm5next/kernels/kda.hpp"
-#include "models/glm5next/kernels/kda_front.hpp"
-#include "models/glm5next/kernels/kda_norm.hpp"
+#include "basalt/kernels/kda.hpp"
+#include "basalt/kernels/kda_front.hpp"
+#include "basalt/kernels/kda_norm.hpp"
 #include "models/glm5next/kernels/kpool.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 
@@ -98,6 +98,7 @@ int main() {
     }
 
     namespace g = basalt::models::glm5next;
+    namespace gk = basalt::kernels;
     constexpr int kHeads = 64, kHd = 128, kC = kHeads * kHd;  // 8192 channels a KDA stream
     constexpr int kKv = 512, kKpool = 4;
     constexpr int kIdxHeads = 32, kIdxDim = 128;
@@ -114,7 +115,7 @@ int main() {
         float *s = d_alloc(state * 4), *q = d_alloc(kC * 4), *k = d_alloc(kC * 4), *v = d_alloc(kC * 4),
               *gg = d_alloc(kC * 4), *b = d_alloc(kHeads * 4), *o = d_alloc(kC * 4);
         const double us = microseconds_per_call(
-            [&] { g::kda_step(s, q, k, v, gg, b, o, kHeads, kHd, kHd, 0); }, kIters);
+            [&] { gk::kda_step(s, q, k, v, gg, b, o, kHeads, kHd, kHd, 0); }, kIters);
         report("kda_step", "64x128x128, 1 tok", us,
                (2.0 * state + 4.0 * kC + kHeads) * 4.0);
         cudaFree(s); cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(gg); cudaFree(b); cudaFree(o);
@@ -128,7 +129,7 @@ int main() {
         cudaMemset(s, 0, state * 4);
         cudaMemset(fr, 0, kRows * front * 4);
         const double us = microseconds_per_call(
-            [&] { g::kda_scan(s, fr, o, kRows, kHeads, kHd, kHd, 0); }, kItersBig);
+            [&] { gk::kda_scan(s, fr, o, kRows, kHeads, kHd, kHd, 0); }, kItersBig);
         report("kda_scan", "64x128x128, 256 tok", us, (2.0 * state + kRows * (front + kC)) * 4.0);
         cudaFree(s); cudaFree(fr); cudaFree(o);
     }
@@ -140,7 +141,7 @@ int main() {
               *qn = d_alloc(kC * 4), *kn = d_alloc(kC * 4), *vo = d_alloc(kC * 4), *gg = d_alloc(kC * 4),
               *be = d_alloc(kHeads * 4);
         const double us = microseconds_per_call(
-            [&] { g::kda_front(x, kC, hist, conv, a, dt, aneg, braw, qn, kn, vo, gg, be, kHeads, kHd, 0); }, kIters);
+            [&] { gk::kda_front(x, kC, hist, conv, a, dt, aneg, braw, qn, kn, vo, gg, be, kHeads, kHd, 0); }, kIters);
         report("kda_front", "64x128, 1 tok", us, (3.0 * kC + 9.0 * kC + 12.0 * kC + 2.0 * kC + 4.0 * kC + 4 * kHeads) * 4.0);
         cudaFree(x); cudaFree(hist); cudaFree(conv); cudaFree(a); cudaFree(dt); cudaFree(aneg); cudaFree(braw);
         cudaFree(qn); cudaFree(kn); cudaFree(vo); cudaFree(gg); cudaFree(be);
@@ -152,7 +153,7 @@ int main() {
         float *o = d_alloc((size_t) rows * kHd * 4), *z = d_alloc((size_t) rows * kHd * 4), *w = d_alloc(kHd * 4),
               *out = d_alloc((size_t) rows * kHd * 4);
         const double us = microseconds_per_call(
-            [&] { g::kda_norm(o, z, w, out, rows, kHd, 1e-5f, 0); }, kIters);
+            [&] { gk::kda_norm(o, z, w, out, rows, kHd, 1e-5f, 0); }, kIters);
         report("kda_norm", "64 rows x 128", us, (3.0 * rows * kHd + kHd) * 4.0);
         cudaFree(o); cudaFree(z); cudaFree(w); cudaFree(out);
     }

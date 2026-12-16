@@ -1,4 +1,4 @@
-// src/models/glm5next/kernels/kda.hpp - see kda.cu: one recurrent KDA (Kimi Delta Attention) step for one token.
+// include/basalt/kernels/kda.hpp - see kda.cu: one recurrent KDA (Kimi Delta Attention) step for one token.
 //
 // KDA is the gated delta rule with a PER-CHANNEL key decay: Gated DeltaNet's scalar per-head alpha becomes a vector,
 // one decay per key channel (the a-side projection has head_k_dim outputs per head). Same state (the matrix every
@@ -16,7 +16,7 @@
 
 #include <cuda_runtime.h>
 
-namespace basalt::models::glm5next {
+namespace basalt::kernels {
 
 /// One recurrent KDA step for `n_heads` heads at once, updating `state` in place.
 ///   state [n_heads][dv][dk] f32  in/out
@@ -34,8 +34,10 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
 /// row t of `out` ([rows][n_heads][dv]). False, with nothing launched, unless dv == dk and dk is 16, 32, 64 or 128 (a
 /// thread keeps its state row in registers). A non-null `first` ([n_heads][dv][dk], the layout of
 /// `state`) also gets the state as it stood after the first token: the state a drafted window falls back to when the
-/// engine keeps only that token.
+/// engine keeps only that token. A non-null `src` (the layout of `state`) is the state the run starts from instead of
+/// `state`, which is then only written: a window read from a committed state that it must leave as it was. `state`
+/// null: the state after the run is not written at all (the run's reads only; `src` then required).
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream, float* first = nullptr);
+              cudaStream_t stream, float* first = nullptr, const float* src = nullptr);
 
-}  // namespace basalt::models::glm5next
+}  // namespace basalt::kernels

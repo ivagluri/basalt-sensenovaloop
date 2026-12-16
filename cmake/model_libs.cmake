@@ -473,8 +473,6 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/forward_attn.cpp
                                   src/models/glm5next/forward_mlp.cpp
                                   src/models/glm5next/forward_proj.cpp
-                                  src/models/glm5next/kernels/kda.cu
-                                  src/models/glm5next/kernels/kda_front.cu src/models/glm5next/kernels/kda_norm.cu
                                   src/models/glm5next/kernels/kpool.cu src/models/glm5next/kernels/idx_score.cu
                                   src/models/glm5next/kernels/idx_select.cu src/models/glm5next/kernels/mla_sparse.cu
                                   src/models/glm5next/kernels/cell_expand.cu
