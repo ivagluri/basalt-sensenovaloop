@@ -29,7 +29,7 @@ namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
+SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu, f.swiglu_after}; }
 
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -468,13 +468,13 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
     }
     // IQ1_S on AVX-512: bitwise equal per token to the ggml dot, the SwiGLU limit included.
-    if (avx512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
+    if (avx512 && !soft && !f.gelu && !f.swiglu_after && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
         iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
     const bool exact_gu_nt =
         nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
-    if (avx512 && !soft && !f.gelu && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
+    if (avx512 && !soft && !f.gelu && !f.swiglu_after && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
         iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }

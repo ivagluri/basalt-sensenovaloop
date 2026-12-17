@@ -1,5 +1,7 @@
 // tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the Qwen3.6-35B-A3B geometry (hidden 2048, expert
-// width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision.
+// width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision; and the
+// tiles at Ling-3.2-air's (hidden 2560, width 768, 512 experts) with its SwiGLU unlimited and limited before or after
+// the activation.
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
@@ -104,6 +106,125 @@ uint32_t f2u(float f) {
     return u;
 }
 float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
+
+// Ling-3.2-air's tiles: 12 tokens of 8 experts from 512, against double with the activations rounded to f16 as the kernel
+// reads them; SwiGLU silu(g) * u, limited after the activation min(silu(g), L) * clamp(u, -L, L) (Air's routed experts)
+// and before it silu(min(g, L)) * clamp(u, -L, L).
+void air_tiles() {
+    constexpr int AH = 2560, AF = 768, AE = 512, AK = 8, n = 12;
+    const size_t blob = moe::blob_bytes(AH, AF), tail_at = moe::tail_offset(AH, AF), mat = (size_t) AF * (AH / 64) * 36;
+    std::printf("ling3 air expert tiles: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", AH, AF, AE, AK, blob);
+    std::vector<uint8_t> hex((size_t) AE * blob, 0);
+    std::vector<Mat> g, u, d;
+    for (int e = 0; e < AE; ++e) {
+        g.push_back(random_mat(AF, AH, 0.0)); u.push_back(random_mat(AF, AH, 0.0)); d.push_back(random_mat(AH, AF, 0.0));
+        const float tail[4] = {(float) (1e-3 * (0.5 + (rng() % 1000) / 1000.0)), (float) (1e-3 * (0.5 + (rng() % 1000) / 1000.0)),
+                               (float) (1e-3 * (0.5 + (rng() % 1000) / 1000.0)), 0.0f};
+        g[e].scale = tail[0]; u[e].scale = tail[1]; d[e].scale = tail[2];
+        uint8_t* b = &hex[(size_t) e * blob];
+        std::memcpy(b, g[e].bytes.data(), mat);
+        std::memcpy(b + mat, u[e].bytes.data(), mat);
+        std::memcpy(b + 2 * mat, d[e].bytes.data(), mat);
+        std::memcpy(b + tail_at, tail, 16);
+    }
+    uint8_t* dexp = up(hex);
+    std::vector<unsigned long long> tb(AE);
+    for (int e = 0; e < AE; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
+    unsigned long long* dtb = up(tb);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> gx((size_t) n * AH);
+    for (float& v : gx) v = nd(rng);
+    for (int t = 0; t < n; ++t) gx[(size_t) t * AH + rng() % AH] *= 12.0f;
+    std::vector<int32_t> gi((size_t) n * AK);
+    for (int t = 0; t < n; ++t) {
+        std::vector<int> all(AE);
+        std::iota(all.begin(), all.end(), 0);
+        std::shuffle(all.begin(), all.end(), rng);
+        for (int k = 0; k < AK; ++k) gi[(size_t) t * AK + k] = all[(size_t) k];
+    }
+    float* dgx = up(gx);
+    int32_t* dgi = up(gi);
+    const int P = n * AK;
+    uint16_t *xh, *th; float* ty; unsigned long long* tptr; int32_t *tst, *tng, *tdst, *ttok;
+    CK(cudaMalloc(&xh, (size_t) n * AH * 2)); CK(cudaMalloc(&th, (size_t) P * AF * 2)); CK(cudaMalloc(&ty, (size_t) P * AH * 4));
+    CK(cudaMalloc(&tptr, (size_t) P * 8)); CK(cudaMalloc(&tst, (size_t) (P + 2) * 4)); CK(cudaMalloc(&tng, 4));
+    CK(cudaMalloc(&tdst, (size_t) P * 4)); CK(cudaMalloc(&ttok, (size_t) P * 4));
+    // the gate and up products in double, once: [pair][AF] (every third pair)
+    std::vector<std::vector<double>> gd(P), ud(P);
+    double smax = 0;
+    for (int p = 0; p < P; p += 3) {
+        const int t = p / AK, e = gi[(size_t) p];
+        std::vector<double> xr(AH);
+        for (int c = 0; c < AH; ++c) xr[(size_t) c] = __half2float(__float2half_rn(gx[(size_t) t * AH + c]));
+        gd[p].assign(AF, 0.0); ud[p].assign(AF, 0.0);
+        for (int r = 0; r < AF; ++r) {
+            for (int c = 0; c < AH; ++c) {
+                gd[p][r] += g[e].at(r, c) * xr[(size_t) c];
+                ud[p][r] += u[e].at(r, c) * xr[(size_t) c];
+            }
+            smax = std::max(smax, std::fabs(gd[p][r] / (1 + std::exp(-gd[p][r]))));
+        }
+    }
+    struct Mode { const char* name; float limit; bool after; };
+    // a limit of 2 bites on many rows and tells the two forms apart (silu(2) = 1.76); one past every value never bites
+    const Mode modes[] = {{"unlimited", 0.0f, false}, {"limited after silu", 2.0f, true},
+                          {"limited before silu", 2.0f, false}, {"limit that never bites", 1e30f, true}};
+    std::vector<std::vector<float>> hs;
+    for (const Mode& m : modes) {
+        const moe::Experts ex{dexp, blob, AE, AH, AF, 40, m.limit, m.after};
+        basalt::kernels::moe_plan(dgi, n, AK, AE, dtb, tptr, tst, tng, tdst, ttok, nullptr);
+        const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, P};
+        moe::gate_up_tile(ex, tp, dgx, n, xh, th, nullptr);
+        moe::down_tile(ex, tp, th, ty, nullptr);
+        CK(cudaDeviceSynchronize());
+        const auto y = down_(ty, (size_t) P * AH);
+        const auto h16 = down_(th, (size_t) P * AF);
+        const auto dst = down_(tdst, (size_t) P);
+        std::vector<float> hp((size_t) P * AF, 0.0f);
+        for (int en = 0; en < P; ++en)
+            for (int r = 0; r < AF; ++r) hp[(size_t) dst[(size_t) en] * AF + r] = __half2float(__ushort_as_half(h16[(size_t) en * AF + basalt::kernels::xt::xh_pos(r)]));
+        Stat sh, sy;
+        double hmax = 0, ymax = 0;
+        int clamped = 0;
+        for (int p = 0; p < P; p += 3) {
+            const int e = gi[(size_t) p];
+            for (int r = 0; r < AF; ++r) {
+                const double gv = gd[p][r], uv = ud[p][r], L = m.limit;
+                double ref = gv / (1 + std::exp(-gv)) * uv;
+                if (L > 0) {
+                    const double uc = std::min(std::max(uv, -L), L);
+                    const double gc = std::min(gv, L);
+                    ref = m.after ? std::min(gv / (1 + std::exp(-gv)), L) * uc : gc / (1 + std::exp(-gc)) * uc;
+                    clamped += ref != gv / (1 + std::exp(-gv)) * uv;
+                }
+                hmax = std::max(hmax, std::fabs(ref));
+                sh.add(hp[(size_t) p * AF + r], ref);
+            }
+            for (int c = 0; c < AH; c += 3) {
+                double a = 0;
+                for (int r = 0; r < AF; ++r) a += d[e].at(c, r) * hp[(size_t) p * AF + r];
+                ymax = std::max(ymax, std::fabs(a));
+                sy.add(y[(size_t) p * AH + c], a);
+            }
+        }
+        std::printf("  SwiGLU %s (limit %.3g): %d of %d checked values changed by the limit\n", m.name, (double) m.limit, clamped,
+                    P / 3 * AF);
+        if (m.limit > 0 && m.limit < 1e29f && clamped == 0) {
+            std::printf("  the limit never bit: the case tests nothing  FAIL\n");
+            ++fails;
+        }
+        report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
+        report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
+        hs.push_back(hp);
+    }
+    const bool apart = hs[1] != hs[2], same = hs[0] == hs[3];
+    std::printf("  limited after != limited before: %s; a limit that never bites == unlimited (bitwise): %s\n",
+                apart ? "ok" : "FAIL", same ? "ok" : "FAIL");
+    fails += !apart + !same;
+    (void) smax;
+    cudaFree(dexp); cudaFree(dtb); cudaFree(dgx); cudaFree(dgi); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr);
+    cudaFree(tst); cudaFree(tng); cudaFree(tdst); cudaFree(ttok);
+}
 
 }  // namespace
 
@@ -441,6 +562,7 @@ int main() {
         bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
         cudaFree(l2); cudaFree(i2); cudaFree(w2);
     }
+    air_tiles();
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

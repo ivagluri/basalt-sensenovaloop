@@ -737,6 +737,10 @@ Q6K_VALUES_PER_JOB = 1 << 22
 GDN_HEAD, GDN_V_HEADS, GDN_K_HEADS = 128, 48, 16
 GDN_QK_ROWS = 4096
 Q6K_LAYOUT = {"attn_qkv": "rows", "attn_gate": "rows", "ssm_out": "cols"}
+# a ling3 pack's other projections (its KDA gates, the MLA latent and the dense FFNs), from the pack's values only: its
+# checkpoint is FP8, not BF16
+Q6K_LING3 = re.compile(r"blk\.(\d+)\.(ssm_f|ssm_g|attn_kv_a_mqa|ffn_gate|ffn_up|ffn_down)\.weight")
+Q6K_LING3_FUSED = re.compile(r"blk\.(\d+)\.attn_[qkv]\.weight")
 
 
 def gdn_block_source(v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS) -> np.ndarray:
@@ -752,10 +756,16 @@ def gdn_index(n: int, first: int, v_heads: int = GDN_V_HEADS, k_heads: int = GDN
     return idx
 
 
-def q6k_target(name: str, info: dict):
-    """The checkpoint tensor name for a Q8_0 dense tensor that can move to Q6_K, else None (rows must be whole blocks)."""
+def q6k_target(name: str, info: dict, arch: str = ""):
+    """The checkpoint tensor name for a Q8_0 dense tensor that can move to Q6_K, else None (rows must be whole blocks).
+    A ling3 pack's own projections give "" (no BF16 source)."""
     if info["type"] != "Q8_0" or info["shape"][0] % Q6K_BLOCK:
         return None
+    if arch == "ling3":
+        if Q6K_LING3.fullmatch(name):
+            return ""
+        if Q6K_LING3_FUSED.fullmatch(name):   # the loader joins a KDA layer's q, k and v rows in one Q8_0 product
+            return None
     for rx, hf in Q6K_TARGETS:
         m = rx.fullmatch(name)
         if m:
@@ -802,7 +812,7 @@ class DenseQ6K:
     `checkpoint` (a directory of safetensors shards) is given, else from the pack's own Q8_0 values. Each BF16
     tensor is checked against the pack's Q8_0 copy: a name or layout mismatch shows as a distance above one step."""
 
-    def __init__(self, tensors: dict, checkpoint=None):
+    def __init__(self, tensors: dict, checkpoint=None, arch: str = ""):
         hf = {}
         if checkpoint:
             for p in sorted(pathlib.Path(checkpoint).glob("model-0*.safetensors")):
@@ -812,7 +822,7 @@ class DenseQ6K:
                         hf[k] = (str(p), base + t["data_offsets"][0], t["dtype"], t["shape"])
         self.plan, self.layout = {}, {}
         for n, info in tensors.items():
-            want = q6k_target(n, info)
+            want = q6k_target(n, info, arch)
             if want is None:
                 continue
             src = hf.get(want)

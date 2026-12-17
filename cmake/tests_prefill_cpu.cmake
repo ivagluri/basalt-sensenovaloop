@@ -234,6 +234,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
+  basalt_cpu_test(NAME native_expert_parity_ling3_air COMMAND native_expert_parity --ling3-air)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
   basalt_cpu_test(NAME native_expert_parity_mxfp4 COMMAND native_expert_parity --mxfp4)
   # the BF16 token embedding gathered and dequantized bit for bit

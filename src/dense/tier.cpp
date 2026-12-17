@@ -2,6 +2,8 @@
 // (models/gemma4/experts.cpp); the second card's share and the prompt staging are this file's.
 #include "basalt/dense/tier.hpp"
 
+#include "tier_peer.hpp"
+
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -35,7 +37,7 @@ struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     Spec sp;
     bool off = false;
-    kernels::NativeExpertLayout layout{};
+    std::vector<kernels::NativeExpertLayout> layouts{};   // per routed layer (its SwiGLU limit)
     // placement, written between windows: the decode and prompt tables and their pinned staging; each expert's place
     unsigned long long* d_tab = nullptr;
     unsigned long long* h_tab = nullptr;
@@ -60,6 +62,9 @@ struct TierExperts::Impl {
     // a chunk is being enqueued (prompt_begin .. prompt_end): its prompt tables name the places as they stood at its start,
     // so windows read beside it (paced) neither learn nor promote, and no copy is queued that could land under its layers
     bool prompt_open = false;
+    bool handoff = false;   // the open chunk reads through the hand-off (prompt_begin), its layers staged otherwise
+    // a staged chunk's second-card experts computed there (tier_peer.hpp), not staged; null: staged with the rest
+    std::unique_ptr<PeerPrompt> pp;
     // mapped: the bell, the experts' inputs [kTierRows][width], the choices [kTierPairs], the host's rows [kTierPairs][width]
     kernels::TierBell* bell = nullptr;
     kernels::TierBell* bell_dev = nullptr;
@@ -145,7 +150,7 @@ struct TierExperts::Impl {
         }
         core::PeerExperts* peer = any_peer ? tier->peer_for(layer) : nullptr;
         std::string pe;
-        if (any_peer && (!peer || !peer->launch_layout(layer, layout, x_m, ids_m, rows, sp.k, kind.data(), pe, out_m))) {
+        if (any_peer && (!peer || !peer->launch_layout(layer, layouts[(size_t) layer], x_m, ids_m, rows, sp.k, kind.data(), pe, out_m))) {
             fail(pe.empty() ? "the second card's experts" : pe);
             return;
         }
@@ -226,7 +231,12 @@ struct TierExperts::Impl {
                     err = "expert " + std::to_string(e) + " of routed layer " + std::to_string(l) + " has no place";
                     return false;
                 }
-                if (w != kMain) {
+                if (pp) {   // the second card's own slot, in its table
+                    const unsigned long long pv = w == kPeer ? (unsigned long long) from : 0;
+                    changed = changed || pp->table(l)[e] != pv;
+                    pp->table(l)[e] = pv;
+                }
+                if (w == kHost || (w == kPeer && !pp)) {
                     if (staged == stage_cap && stage) {
                         err = "routed layer " + std::to_string(l) + " has more experts off the card than its staging holds (" +
                               std::to_string(stage_cap) + ")";
@@ -258,7 +268,7 @@ struct TierExperts::Impl {
             err = std::string("expert tables: ") + cudaGetErrorString(ce);
             return false;
         }
-        return true;
+        return !pp || pp->upload(err);
     }
 
     // The pending window's choices through the tier's lookups and promotions, after the copies the window before carried
@@ -295,7 +305,7 @@ struct TierExperts::Impl {
         cudaStreamWaitEvent(copy, used_ev[(size_t) (tl & 1)], 0);
         const size_t base = (size_t) tl * sp.n_expert;
         for (int e = 0; e < sp.n_expert; ++e) {
-            if (where[base + e] == kMain) continue;
+            if (where[base + e] == kMain || (where[base + e] == kPeer && pp)) continue;
             void* dst = (void*) (uintptr_t) h_ptab[base + e];
             cudaError_t ce = where[base + e] == kPeer
                                  ? cudaMemcpyPeerAsync(dst, sp.device, src[base + e], peer_dev[(size_t) tl], sp.blob, copy)
@@ -323,7 +333,12 @@ std::unique_ptr<TierExperts> TierExperts::make(core::ExpertTier& tier, const Spe
     Impl& p = *out->impl_;
     p.tier = &tier;
     p.sp = spec;
-    p.layout = kernels::native_expert_layout(kTypeNvfp4, kTypeNvfp4, spec.width, spec.ff);
+    p.layouts.assign((size_t) spec.n_layers, kernels::native_expert_layout(kTypeNvfp4, kTypeNvfp4, spec.width, spec.ff));
+    for (size_t l = 0; l < spec.limit.size() && l < p.layouts.size(); ++l)
+        if (spec.limit[l] > 0.0f) {
+            p.layouts[l].swiglu_limit = spec.limit[l];
+            p.layouts[l].swiglu_after = true;
+        }
     const size_t tab_n = (size_t) spec.n_layers * spec.n_expert;
     p.where.assign(tab_n, kMain);
     p.src.assign(tab_n, nullptr);
@@ -378,6 +393,28 @@ std::unique_ptr<TierExperts> TierExperts::make(core::ExpertTier& tier, const Spe
         return nullptr;
     }
     p.off = std::any_of(p.where.begin(), p.where.end(), [](uint8_t w) { return w != kMain; });
+    // one second card holding experts: it computes its share of a staged chunk (the tables placed again without them)
+    int peer = -1;
+    bool one_peer = true;
+    for (int d : p.peer_dev)
+        if (d >= 0) {
+            one_peer = one_peer && (peer < 0 || peer == d);
+            peer = d;
+        }
+    if (peer >= 0 && one_peer) {
+        p.pp = std::make_unique<PeerPrompt>();
+        std::string pe;
+        if (!p.pp->open(spec.device, peer, PeerPrompt::Dims{spec.n_layers, spec.n_expert, spec.k, spec.width, spec.ff, spec.limit}, pe)) {
+            basalt::log::info("basalt dense", "%s: prompt chunks stage the second card's experts", pe.c_str());
+            p.pp.reset();
+        } else {
+            p.tables = false;
+            if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
+                if (err.empty()) err = "dense: cannot write the expert tables";
+                return nullptr;
+            }
+        }
+    }
     if (p.off && stage_cap <= 0) {
         err = "dense: experts off the card without a prompt staging buffer";
         return nullptr;
@@ -406,9 +443,10 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     return p.learn(stream, err);
 }
 
-void TierExperts::ring(int tl, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
+void TierExperts::ring(int tl, int rows, const float* x, const int32_t* ids, cudaStream_t stream, bool log) {
     Impl& p = *impl_;
     kernels::tier_ring(ids, rows, p.sp.k, tab(tl), x, p.sp.width, tl, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
+    if (!log) return;
     if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) tl * kernels::kTierPairs, ids, (size_t) rows * p.sp.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
@@ -447,15 +485,42 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
 }
 
-bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
+int TierExperts::handoff_rows() { return 512; }
+
+bool TierExperts::prompt_handoff() const { return impl_->off && impl_->handoff; }
+
+bool TierExperts::prompt_peer(int tl) const {
+    const Impl& p = *impl_;
+    return p.pp && p.off && !p.handoff && p.peer_dev[(size_t) tl] >= 0;
+}
+
+void TierExperts::prompt_split(int tl, int rows, const int32_t* ids, const void* a4x, size_t a4x_bytes, const float* gsx,
+                               int32_t* bounds, int32_t* tok, int32_t* dst, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (std::string e; !p.pp->split(tl, rows, ids, a4x, a4x_bytes, gsx, bounds, tok, dst, stream, e)) p.fail(e);
+}
+
+void TierExperts::prompt_join(int tl, uint16_t* y, cudaStream_t stream) {
+    (void) tl;
+    impl_->pp->join(y, stream);
+}
+
+uint64_t TierExperts::peer_prompt_bytes(const Spec& spec) {
+    return PeerPrompt::peer_bytes(PeerPrompt::Dims{spec.n_layers, spec.n_expert, spec.k, spec.width, spec.ff, spec.limit});
+}
+
+bool TierExperts::prompt_begin(cudaStream_t stream, int rows, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    p.handoff = rows <= handoff_rows();
+    if (p.handoff) p.wake();   // the host's thread spins for the chunk's rings
     // the copies under way land and the tables follow; a window's choices still pending wait for the first window after
     // the chunk (their promotions would queue copies a later window could issue under the chunk's layers)
     p.tier->settle();
     if (!p.place(stream, err)) return false;
     p.prompt_open = true;
+    if (p.handoff) return true;   // nothing staged: the layers read the slots and ring for the rest
     cudaEvent_t ev = p.prompt_ev;
     cudaEventRecord(ev, stream);   // the staging starts behind whatever the stream ran before this chunk
     cudaStreamWaitEvent(p.copy, ev, 0);
@@ -464,20 +529,24 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     return !failed(err);
 }
 
-void TierExperts::prompt_end() { impl_->prompt_open = false; }
+void TierExperts::prompt_end() {
+    impl_->prompt_open = false;
+    impl_->handoff = false;
+}
 
 void TierExperts::prompt_layer(int tl, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.handoff) return;
     cudaStreamWaitEvent(stream, p.staged_ev[(size_t) tl], 0);
 }
 
 void TierExperts::prompt_layer_done(int tl, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
-    cudaEventRecord(p.used_ev[(size_t) (tl & 1)], stream);
-    cudaEventRecord(p.prompt_ev, stream);
+    cudaEventRecord(p.prompt_ev, stream);   // the chunk's reads of the slots end here: no promotion's copy lands before
     p.prompt_seen = true;
+    if (p.handoff) return;
+    cudaEventRecord(p.used_ev[(size_t) (tl & 1)], stream);
     p.stage_layer(tl + 2);
 }
 

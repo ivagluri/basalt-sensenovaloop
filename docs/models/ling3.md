@@ -1,5 +1,7 @@
 # Ling-3.0-tiny
 
+Ling-3.2-air, the family's larger model (images and video too), is [below](#ling-32-air).
+
 inclusionAI's hybrid mixture-of-experts language model (`bailing_hybrid`; the pack's architecture is `ling3`), on the
 shared dense stack: 24 layers, 18 of them Kimi delta attention (a recurrent state, no cache) and 6 latent attention,
 text only. It runs with the same command as any model: `basalt serve PACK`. The pack is 4.8 GiB and fits one card whole
@@ -241,3 +243,80 @@ card's row: one run):
   only the first session has the second state buffer). It was also slower at 4 and 8 conversations.
 - The drafter's cells are FP16, 40 KiB a token: six times the model's own. A quantized format was not tried.
 - For a short prompt the KDA layers are now the largest share of the time.
+
+# Ling-3.2-air
+
+inclusionAI's multimodal mixture-of-experts model (`bailing_moe_v3_vl`, about 104B parameters, 8 of 512 experts a
+token) on the same stack and the same `ling3` architecture as Tiny: 42 layers, 35 of them Kimi delta attention and 7
+latent attention, text, images and video. Its pack is 68.1 GiB, so it runs across both cards and system RAM:
+`--gpu 0,1 --gpu-mode peer`. There is no published pack.
+
+## Pack (Ling-3.2-air)
+
+Build it from the FP8 checkpoint ([inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)):
+
+```sh
+python3 tools/convert/convert.py --checkpoint Ling-3.2-air --name "Ling 3.2 Air" --out Ling-3.2-air-NVFP4.basalt
+python3 tools/convert/convert.py --requant-dense-q6k Ling-3.2-air-NVFP4.basalt --out Ling-3.2-air-NVFP4-DQ6K.basalt
+python3 tools/convert/convert.py --requant-head-nvfp4 Ling-3.2-air-NVFP4-DQ6K.basalt --checkpoint Ling-3.2-air \
+    --out Ling-3.2-air-NVFP4-DQ6K-H4.basalt
+```
+
+- The checkpoint is FP8 E4M3 with 128 x 128 block scales (`weight_scale_inv`); there is no BF16 release. The routed
+  experts (layers 2 to 41) are dequantized and rounded once to NVFP4; the other projections and the head are Q8_0
+  from the dequantized values. The vision tower and its projector are a GGUF section (`vision/mmproj`).
+- The MTP layer (layer 42) is left out: the engine does not draft with it yet.
+- Size: 68.12 GiB (experts 63.28, projections and head 3.99, vision 0.82), 11 sections. On Linux with 11 workers the
+  conversion took 5.9 hours.
+- The two requants make the shipped pack, 67.59 GiB: `--requant-dense-q6k` rounds 245 projections to Q6_K from the
+  pack's Q8_0 values (the KDA f/g and output, the latent's down projection, attention outputs, the dense and shared
+  FFNs; a KDA layer's q, k and v stay Q8_0, read as one product), and `--requant-head-nvfp4` rounds the head to NVFP4
+  from the checkpoint's BF16 `lm_head` (0.211 GiB from 0.398). Smoke KLD: 0.0193 before, 0.0201 with Q6_K, 0.0198
+  with both.
+
+## Architecture (Ling-3.2-air)
+
+- Hidden 2,560, 32 heads, vocabulary 157,184. Latent attention at layers 5, 11, ..., 41 with no query compression (a
+  direct `q_proj`), latent 512, rotated 64. KDA heads of 128.
+- Two leading dense FFNs (6,144 wide), then 512 experts 768 wide in 8 groups (4 kept), 8 a token, one shared expert,
+  a sigmoid router with a bias, scale 2.5.
+- The SwiGLU is limited after the activation: `min(silu(g), L) * clamp(u, -L, L)`, routed experts L = 4 on layers 35
+  to 41, the shared expert 5 on 34 to 39 and 7 on 40 and 41.
+- Positions are three-axis (mRoPE sections 8, 12, 12): text uses one position for all three; an image's rows sit
+  about the grid's centre, `(t, h, w) = (p, p + r - (ny - 1) / 2, p + c - (nx - 1) / 2)`, and the text after it
+  goes on at `p + 1`. A video is two-frame groups, each placed as a picture.
+- Images: a Qwen3-VL vision tower (27 blocks of 1,152) whose merger is its norm only, then the checkpoint's projector
+  (4,608 to 2,560, exact GELU, 2,560 to 2,560). CLIP mean and std, 4,096 to 4,194,304 pixels, sides multiples of 32.
+  The processor writes a newline after each picture.
+- Video follows the checkpoint's processor: 2 frames a second, at most 32, sized so all frames hold 9.4 megapixels,
+  OpenCV's cubic resize, and each two-frame group written as `<t seconds><|vision_start|>...<|vision_end|>`. Its
+  timestamps are the processor's (group k at k / 2 s at the default rate), which is not the group's real time.
+- Chat: the template is Tiny's with image and video parts and `preserve_thinking` (a request's
+  `preserve_reasoning`). The server's prompts equal the release's own on the cases in
+  `serve/tests/fixtures/ling3air_golden.json`.
+
+## Measurements (Ling-3.2-air)
+
+RTX 5070 Ti (300 W, PCIe 3.0 x16) and RTX 5060 Ti (180 W, PCIe 3.0 x4, no peer access between the cards), 62 GB of
+RAM, 12 cores (Ryzen 5 5600G), driver 620.85.02; `--gpu 0,1 --gpu-mode peer`. Placement a layer: 43 experts on the
+5070 Ti, 117 on the 5060 Ti, 352 in RAM. The shipped pack (sha256 eff3942f...5329), `basalt-bench -p 128,512,4096,16384
+-t conv,struct,prose`, two cold runs. llama.cpp is its server image over inclusionAI's Q4_K_M GGUF on the same token
+streams (`-c 20480 -fitt 768 -fitc 20480 -lm none`), two runs.
+
+| t/s | prompt 128 | prompt 512 | prompt 4k | prompt 16k | decode conv | struct | prose |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| this pack | 121-130 | 163 | 658-690 | 921 | 44 | 64 | 49-50 |
+| llama.cpp Q4_K_M | | 162 | 241 | 238 | 27 | 25 | 27 |
+
+- A prompt chunk of up to 512 tokens runs its experts where they are, as a decode window does (the second card's
+  there, the RAM ones on the CPU pool): about 0.4 s for 32 tokens, 1.0 s for 128, 3.6 s for 512. A longer chunk
+  (up to 4,096 tokens) copies the RAM experts to the main card, about 46 GB at the link's 12.6 GB/s, while the second
+  card computes its own: about 3.7-3.9 s a chunk. Through the server: a short question's first token 0.3 s, a
+  picture (1,567 tokens) 4.3 s, a four-group clip (2,507 tokens) 16.1 s. Before this every chunk copied every
+  expert off the main card (about 63 GB, the second card's through host memory): 8.7 s a chunk, prompt 512 70,
+  4k 258, 16k 410 t/s.
+- Quality against the checkpoint (fp32, its FP8 weights dequantized), on conversations the pack wrote itself: the
+  full suite (417 conversations, 189,259 scored rows) KLD 0.0272 +- 0.0011, median 0.0001, p99 0.39, top-1 95.7%,
+  for the shipped pack; the smoke set (10) 0.0198 +- 0.0048, top-1 97.3% (0.0204 +- 0.0048, 97.3% with the
+  prompt paths above). The greedy text below was measured on the 68.12 GiB pack. Teacher-forced greedy text: 271 of 288 tokens are the reference's top
+  choice; images and video 116 of 128; every difference is the reference's second to fourth choice.

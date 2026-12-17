@@ -24,6 +24,8 @@ struct Experts {
     size_t blob = 0;
     int n_expert = 0, hidden = 0, ff = 0;
     int type = 40;
+    float swiglu_limit = 0.0f;   ///< > 0: the limited SwiGLU (NativeExpertLayout::swiglu_limit / swiglu_after)
+    bool swiglu_after = false;
 };
 
 /// Where an expert's FP32 tail {s_gate, s_up, s_down, 0} lies in its blob, and the blob's bytes (the tail rounded up to a

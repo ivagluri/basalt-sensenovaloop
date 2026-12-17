@@ -101,6 +101,18 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
+// swiglu_scaled_kernel with the limit after the activation (Ling 3.2): min(silu(g sg), limit) clamp(u su, -limit, limit)
+__global__ void swiglu_after_kernel(const float* g, const float* u, const float* __restrict__ sg, const float* __restrict__ su,
+                                    float limit, float* h, int64_t rows, int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    const float gv = g[r * ld + c] * (sg ? *sg : 1.0f), uv = fminf(fmaxf(u[r * ld + c] * (su ? *su : 1.0f), -limit), limit);
+    h[i] = fminf(gv / (1.0f + expf(-gv)), limit) * uv;
+}
+
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).

@@ -31,6 +31,8 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --q8k-quant\n"
+                             "       native_expert_parity --ling3-air   (the CPU tier's NVFP4 expert at Ling-3.2-air's geometry,"
+                             " SwiGLU limited after and before the activation)\n"
                              "       native_expert_parity --bf16-embd\n"
                              "       native_expert_parity --q6k-embd\n"
                              "       native_expert_parity --q8-embd-hot\n");
@@ -45,6 +47,8 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     if (mode == "--q8k-quant") {
         failures += check_q8k_quant();
+    } else if (mode == "--ling3-air") {
+        failures += check_ling3_air();
     } else if (mode == "--gemma4") {
         failures += check_gemma4(gpu());
     } else if (mode == "--gateless") {

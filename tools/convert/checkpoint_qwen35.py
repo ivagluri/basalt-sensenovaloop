@@ -41,6 +41,7 @@ import checkpoint as C
 import fp4q_cuda
 import model_sections as S
 from fp8_fp4_codecs import FP4Q_STEPS, e2m1_round, e4m3_round, fp4q_rows, ue4m3_round  # noqa: F401
+from fp4_rounding import (E2M1, E4M3, UE4M3, f8q_row_scales, e4m3_round, fp4q_global, bf16_round, ue4m3_round, e2m1_round, FP4Q_STEPS, fp4q_rows, fp4q_gptq, nvfp4_scale_tiles)  # noqa: E402,F401
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -50,9 +51,6 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 ARCH = "qwen35"
 TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
 ROWS_PER_JOB = 1 << 22
-E4M3 = S.fp8_e4m3_table()
-E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float64)
-UE4M3 = E4M3[:127].astype(np.float32)     # the finite non-negative codes, ascending
 
 # checkpoint tensor (after `model.language_model.layers.N.` or `mtp.layers.0.`) -> (GGUF name, form, transform)
 #   forms: Q8 (Q8_0 from BF16; the main model's FP8 projections become F8, their codes kept, NVFP4 ones FP4), FP4 (NVFP4
@@ -90,7 +88,7 @@ GLOBAL = {
     "mtp.pre_fc_norm_embedding.weight": ("mtp.pre_fc_norm_embedding.weight", "F32", "norm"),
     "mtp.pre_fc_norm_hidden.weight": ("mtp.pre_fc_norm_hidden.weight", "F32", "norm"),
 }
-QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|input_scale|weight_global_scale|input_global_scale)$")
+QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|weight_scale_inv|input_scale|weight_global_scale|input_global_scale)$")
 METHODS = dict(C.METHODS, id="as stored")
 
 
@@ -100,6 +98,7 @@ class Tensor:
         self.type_name = {"Q8": "Q8_0", "FP4": "NVFP4_PLANES", "FP4Q": "NVFP4_PLANES", "F8": "F8_E4M3", "F8Q": "F8_E4M3"}.get(form, form)
         self.type_id = TYPE_ID[self.type_name]
         self.packed = False      # an NVFP4 source (codes, weight_scale and a tensor scale beside them)
+        self.fp8b = None         # a block-FP8 source: its weight_scale_inv (path, offset, dtype); read into Q8_0
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
@@ -185,7 +184,8 @@ class Plan:
             packed = dt == "U8"
             if mm and form == "FP4":
                 form = "Q8"           # the drafter's MLP is BF16 in the checkpoint
-            if form == "Q8" and dt == "F8_E4M3":
+            fp8b = dt == "F8_E4M3" and key[:-len(".weight")] + ".weight_scale_inv" in ck.t
+            if form == "Q8" and dt == "F8_E4M3" and not fp8b:
                 form = "F8"           # FP8 projections keep their codes and scale
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
@@ -209,7 +209,9 @@ class Plan:
                 ne = list(reversed(shape))
             if form == "Q8" and (len(ne) != 2 or ne[0] % 32):
                 raise S.ConvertError(f"{k}: rows of {ne[0]} values cannot be Q8_0")
-            if form == "Q8" and dt != "BF16":
+            if fp8b and (form != "Q8" or how != "id" or len(shape) != 2):
+                raise S.ConvertError(f"{k}: a block-FP8 tensor is read only into Q8_0, as stored")
+            if form == "Q8" and dt != "BF16" and not fp8b:
                 raise S.ConvertError(f"{k} is {dt}; projections are read from FP8 or BF16")
             if form == "BF16" and packed and len(shape) != 2:
                 raise S.ConvertError(f"{k}: NVFP4 codes of shape {shape}")
@@ -234,7 +236,12 @@ class Plan:
                 if cols % 256:
                     raise S.ConvertError(f"{k}: F8_E4M3 rows of {cols} values (the kernels read multiples of 256)")
                 self.row_scale[gname] = f8q_row_scales(_bf16_row_amax(ck.t[k][0], ck.t[k][1], shape))
-            if dt == "F8_E4M3":
+            if fp8b:   # one scale per 128 x 128 block, the factor the codes are multiplied by
+                si = k[:-len(".weight")] + ".weight_scale_inv"
+                if ck.t[si][2] not in ("F32", "BF16") or ck.t[si][3] != [-(-shape[0] // C.FP8_BLOCK), -(-shape[1] // C.FP8_BLOCK)]:
+                    raise S.ConvertError(f"{si}: not an F32 or BF16 block scale of the matrix {shape}")
+                t.fp8b = (ck.t[si][0], ck.t[si][1], ck.t[si][2])
+            elif dt == "F8_E4M3":
                 ck.need(k[:-len(".weight")] + ".weight_scale", "F32", ())
                 self.scales[gname] = (k[:-len(".weight")] + ".weight_scale", False)
         if unknown:
@@ -261,7 +268,11 @@ class Plan:
     # ---- float tensors
     def values(self, name) -> np.ndarray:
         t = self.tensors[name]
-        x = self.nvfp4_values(name) if t.packed else self.ck.values(t.src)
+        if t.fp8b:
+            p, off, _, (rows, cols), _ = self.ck.t[t.src]
+            x = C.fp8b_rows((p, off), t.fp8b, rows, cols, 0, rows)
+        else:
+            x = self.nvfp4_values(name) if t.packed else self.ck.values(t.src)
         if t.how == "gconv":
             x = x[:, 0, :]
         if t.how == "norm":
@@ -352,6 +363,11 @@ class Plan:
             for r in range(0, ne1, step):
                 yield ("f8q", str(p), off, ne0, r, self.row_scale[name][r:r + step])
             return
+        if t.fp8b:   # block-FP8 rows, a block of 128 rows a job at least, dequantized and rounded to Q8_0
+            step = max(C.FP8_BLOCK, ROWS_PER_JOB // ne0 // C.FP8_BLOCK * C.FP8_BLOCK)
+            for r in range(0, ne1, step):
+                yield ("fp8b", str(p), off, t.fp8b, ne1, ne0, r, min(step, ne1 - r))
+            return
         scale = float(self.ck.values(t.src[:-len(".weight")] + ".weight_scale")) if dt == "F8_E4M3" else None
         step = max(1, ROWS_PER_JOB // ne0)
         for r in range(0, ne1, step):
@@ -386,24 +402,6 @@ def _bf16_row_amax(path, off, shape) -> np.ndarray:
     return np.concatenate([np.abs(S._bf16_to_f32(np.ascontiguousarray(mm[r:r + step]))).max(-1) for r in range(0, rows, step)])
 
 
-def f8q_row_scales(amax: np.ndarray) -> np.ndarray:
-    """Rows' FP32 scales for E4M3 codes: amax / 448 (a row's largest |value| maps to the largest code), 1 for a zero row."""
-    s = amax.astype(np.float32) / np.float32(448)
-    return np.where(s > 0, s, np.float32(1)).astype(np.float32)
-
-
-def fp4q_global(amax: float) -> np.float32:
-    """The tensor scale of a matrix rounded to NVFP4: its largest |value| maps to E2M1 6 at the largest UE4M3 scale."""
-    return np.float32(amax) / np.float32(6.0 * 448.0) if amax > 0 else np.float32(1)
-
-
-def bf16_round(x: np.ndarray) -> np.ndarray:
-    """float64 values -> BF16 bits, to nearest with ties to even, rounded once (no subnormals: rows of weights)."""
-    m, e = np.frexp(x)
-    y = np.ldexp(np.round(m * 256.0), e - 8).astype(np.float32)   # 8 significant bits: exact in float32
-    return (y.view(np.uint32) >> 16).astype("<u2")
-
-
 def fp4q_bf16(u: np.ndarray, x: np.ndarray, gs: np.float32):
     """`fp4q_rows` on BF16 bits `u` and their float32 values `x` [rows, K]: on the GPU when built, else on the CPU."""
     rows, K = x.shape
@@ -411,44 +409,16 @@ def fp4q_bf16(u: np.ndarray, x: np.ndarray, gs: np.float32):
     return done if done is not None else fp4q_rows(x, np.float32(gs))
 
 
-def fp4q_gptq(x: np.ndarray, gs: np.float32, hessian: np.ndarray, damp: float = 0.01, block: int = 128):
-    """fp4q_rows with error feedback (GPTQ): columns are rounded in order and each one's error, through the inverse
-    Cholesky factor of `hessian` [K, K] (the second moment of the inputs, damped by `damp` x its mean diagonal), moves
-    the columns not yet rounded. A 16-value group's scale is fp4q_rows' (its error weighed by the diagonal) on the
-    group's values as they stand when the group is reached."""
-    rows, K = x.shape
-    w = np.array(x, np.float32)
-    h = np.array(hessian, np.float64)
-    dead = np.diag(h) <= 0
-    h[dead, dead] = 1
-    h += damp * np.mean(np.diag(h)) * np.eye(K)
-    hinv = np.linalg.cholesky(np.linalg.inv(h)).T.astype(np.float32)        # upper triangular
-    dg = np.diag(h).astype(np.float32)
-    codes, scales = np.empty((rows, K), np.uint8), np.empty((rows, K // 16), np.uint8)
-    for i1 in range(0, K, block):
-        i2 = min(i1 + block, K)
-        w1, e1, hi = w[:, i1:i2].copy(), np.zeros((rows, i2 - i1), np.float32), hinv[i1:i2, i1:i2]
-        for i in range(i2 - i1):
-            c = i1 + i
-            if c % 16 == 0:
-                sc = fp4q_rows(w1[:, i:i + 16], gs, dg[c:c + 16])[1][:, 0]
-                scales[:, c // 16] = sc
-                sd = UE4M3[sc] * gs
-                inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
-            q = e2m1_round(w1[:, i] * inv)
-            codes[:, c] = q
-            err = (w1[:, i] - E2M1[q].astype(np.float32) * sd) / hi[i, i]
-            w1[:, i:] -= np.outer(err, hi[i, i:])
-            e1[:, i] = err
-        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
-    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8), scales
-
 
 def _job(args):
     if args[0] == "slice":   # BF16 rows [row0, row0 + rows), columns [c0, c0 + ne0) of a [.][width] matrix, as Q8_0
         _, path, off, width, c0, ne0, row0, rows = args
         mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * width * 2, shape=(rows, width))
         x = S._bf16_to_f32(np.ascontiguousarray(mm[:, c0:c0 + ne0])).reshape(-1)
+        return S.q8_0(x) if np.isfinite(x).all() else "a non-finite value"
+    if args[0] == "fp8b":   # block-FP8 rows dequantized in float32, then Q8_0
+        _, path, off, sc, ne1, ne0, row0, rows = args
+        x = C.fp8b_rows((path, off), sc, ne1, ne0, row0, rows).reshape(-1)
         return S.q8_0(x) if np.isfinite(x).all() else "a non-finite value"
     if args[0] in ("fp4c", "fp4s"):   # code rows as stored (value 2i in the low nibble of byte i); scale rows into their
         # tiles (rows in 128s); both with rows / columns in the GGUF head order (whole 128-value heads move)
@@ -503,13 +473,6 @@ def _job(args):
     if not np.isfinite(x).all():
         return "a non-finite value"
     return S.q8_0(x)
-
-
-def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
-    """UE4M3 scales [rows, K/16] (rows in 128s) -> the NVFP4_PLANES scale tiles: per 128 rows and 4 groups a 512-byte tile
-    (tiles row-block major), byte (r % 32) * 16 + ((r % 128) // 32) * 4 + g % 4 (include/basalt/kernels/nvfp4_planes.hpp)."""
-    rows, groups = sc.shape
-    return np.ascontiguousarray(sc.reshape(rows // 128, 4, 32, groups // 4, 4).transpose(0, 3, 2, 1, 4)).reshape(-1)
 
 
 # ------------------------------------------------------------------ metadata
@@ -598,11 +561,13 @@ VISION_GLOBAL = {
 # the vision configs whose tower is the Qwen3-VL ViT without deepstack layers (Qwen3.5's, and Qwen4's, which llama.cpp converts
 # with its Qwen3-VL vision model unchanged)
 VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5", "qwen4_vision", "qwen4_moe_vision",
-                "qwen4_exp_vision")
+                "qwen4_exp_vision", "qwen3_moe_vit")
 
 
-def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
-    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, projector: dict | None = None, extra: tuple = ()) -> None:
+    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout). `projector`:
+    the mm.0 / mm.2 sources when the checkpoint keeps them outside the merger (src -> (GGUF name, type)); `extra`: more
+    (key, value, type) metadata."""
     vc = ck.config["vision_config"]
     if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
@@ -611,14 +576,15 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
                     ("general.name", name + " (mmproj)", "string"), ("clip.has_vision_encoder", True, "bool"),
                     ("clip.projector_type", "qwen3vl_merger", "string"), ("clip.use_gelu", True, "bool"),
-                    ("clip.vision.projection_dim", int(vc["out_hidden_size"]), "u32"),
+                    ("clip.vision.projection_dim", int(vc["out_hidden_size"]) if projector is None else
+                     int(ck.t[next(k for k, g in projector.items() if g[0] == "mm.2.weight")][3][0]), "u32"),
                     ("clip.vision.image_size", 768, "u32"), ("clip.vision.patch_size", int(vc["patch_size"]), "u32"),
                     ("clip.vision.embedding_length", int(vc["hidden_size"]), "u32"),
                     ("clip.vision.feed_forward_length", int(vc["intermediate_size"]), "u32"),
                     ("clip.vision.block_count", int(vc["depth"]), "u32"),
                     ("clip.vision.attention.head_count", int(vc["num_heads"]), "u32"),
                     ("clip.vision.attention.layer_norm_epsilon", 1e-6, "f32"),
-                    ("clip.vision.spatial_merge_size", int(vc["spatial_merge_size"]), "u32")):
+                    ("clip.vision.spatial_merge_size", int(vc["spatial_merge_size"]), "u32")) + tuple(extra):
         w.add(k, v, t)
     w.add("clip.vision.image_mean", [float(x) for x in pp["image_mean"]], "array:f32")
     w.add("clip.vision.image_std", [float(x) for x in pp["image_std"]], "array:f32")
@@ -637,7 +603,9 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     for l in range(int(vc["depth"])):
         for k, (g, ty) in VISION_BLOCK.items():
             put(f"v.blk.{l}.{g}", f"model.visual.blocks.{l}.{k}", ty)
-    for k, (g, ty) in VISION_GLOBAL.items():
+    glob = VISION_GLOBAL if projector is None else \
+        dict({k: v for k, v in VISION_GLOBAL.items() if ".merger.linear_fc" not in k}, **projector)
+    for k, (g, ty) in glob.items():
         put(g, k, ty)
     pw = ck.values("model.visual.patch_embed.proj.weight")     # [out, 3, t=2, 16, 16]
     if pw.ndim != 5 or pw.shape[2] != 2:

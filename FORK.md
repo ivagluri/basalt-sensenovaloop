@@ -10,6 +10,7 @@ experiment, not part of Basalt and not supported by its maintainers. Basalt's ow
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | mixture of experts, 2.5B active, text | NVFP4 experts + DSpark, 9.3 GiB | 363 to 895 tok/s | [guide](docs/models/minicpm5.md) |
 | [Nanbeige 4.3 3B](#nanbeige-43) | dense 3B, all 22 layers run twice, text | Nanbeige's Q6_K + DFlash 2, 4.9 GiB | 148 to 600 tok/s | [guide](docs/models/nanbeige.md) |
 | [Ling-3.0-tiny](#ling-30-tiny) | mixture of experts over recurrent (KDA) and latent attention layers, text | NVFP4 experts, 4.8 GiB | 342 to 370 tok/s, 530 to 1,226 with its UBTree drafter | [guide](docs/models/ling3.md) |
+| [Ling-3.2-air](#ling-32-air) | Tiny's big sibling, 104B (8 of 512 experts), images and video | NVFP4 experts, 67.6 GiB, both cards + RAM | 44 to 65 tok/s | [guide](docs/models/ling3.md#ling-32-air) |
 
 Decode ranges are the chat-to-structured-output spread with each model's drafter (`basalt-bench`, 300 W). Everything
 was built and run on Linux with CUDA 13.4, on an RTX 5070 Ti and an RTX 5060 Ti.
@@ -197,6 +198,43 @@ together (2,485 tok/s at 64). Numbers: [model guide](docs/models/ling3.md#measur
 - Prompt speed was first half of llama.cpp's. The time was in the latent attention, which read a prompt with the
   one-row decode kernels; it now uses the tensor-core kernel Hy4 already had, and one batched product for all heads.
 
+## Ling-3.2-air
+
+```sh
+hf download inclusionAI/Ling-3.2-air --local-dir models/Ling-3.2-air
+python3 tools/convert/convert.py --checkpoint models/Ling-3.2-air --name "Ling 3.2 Air" --out models/Ling-3.2-air-NVFP4.basalt
+python3 tools/convert/convert.py --requant-dense-q6k models/Ling-3.2-air-NVFP4.basalt --out models/Ling-3.2-air-NVFP4-DQ6K.basalt
+python3 tools/convert/convert.py --requant-head-nvfp4 models/Ling-3.2-air-NVFP4-DQ6K.basalt --checkpoint models/Ling-3.2-air \
+    --out models/Ling-3.2-air-NVFP4-DQ6K-H4.basalt
+bin/basalt serve models/Ling-3.2-air-NVFP4-DQ6K-H4.basalt --gpu 0,1 --gpu-mode peer --vision dynamic
+```
+
+The pack is 67.6 GiB; the conversion takes about 6 hours on Linux and the two requants about 10 minutes each (each
+writes a full copy, so keep room for two packs). It needs both cards and about 48 GB of free RAM
+(the experts that fit on neither card). In a server config: `"gpu": "0,1", "gpu-mode": "peer", "vision": "dynamic"`.
+
+| | Prompt 512 | Prompt 4k | Prompt 16k | Decode conv / struct / prose |
+| --- | ---: | ---: | ---: | ---: |
+| this pack | 163 | 658-690 | 921 | 44 / 64 / 49-50 |
+| llama.cpp Q4_K_M | 162 | 241 | 238 | 27 / 25 / 27 |
+
+RTX 5070 Ti (300 W) + RTX 5060 Ti (180 W) on PCIe 3.0. A short question's first token comes in about 0.3 s. Against the FP8 checkpoint the pack scores KLD 0.0272 and 95.7% same
+top-1 on the full quality suite (417 conversations). Numbers: [model guide](docs/models/ling3.md#measurements-ling-32-air).
+
+### Notes
+
+- Prompts of up to 512 tokens run their experts where they live (the main card, the second card, the CPU for those
+  in RAM), as decode does: a short question starts in about 0.3 s. A longer chunk copies the RAM experts to the main
+  card (about 3.7 s a chunk of up to 4,096 tokens on PCIe 3.0) while the second card computes its own; before this
+  every chunk copied every expert off the main card, about 8.7 s. A picture of ~1,600 tokens starts in about 4 s.
+- With more than 2 conversations at once give the KV pool room: `--expert-cache 1200` (30 experts a layer on the
+  main card) fits 4.
+- Its MTP layer is left out of the pack (no drafting yet). The two requants (Q6_K projections, NVFP4 head) save
+  0.53 GiB for +0.0005 KLD on the smoke set; the experts are 94% of the pack. A KDA layer's q, k and v stay Q8_0 (the
+  engine reads them as one product).
+- Video sampling, sizes and timestamps follow the checkpoint's own processor, including its timestamps (group k at
+  k / 2 s), which are not the frames' real times.
+
 ## Adding a model
 
 Upstream's docs stay as they are; this file is written for a person. A new model's section here follows the others:
@@ -297,6 +335,29 @@ meant to be inert for the models Basalt ships. By the model that needed it:
   whole; and a batch window that drafts nothing lets its context rows wait, written together once in 31 rounds. Other
   models' drafters (Qwen3.8's UBTree and DFlash 2, which a short `--max-context` also makes whole-context) keep the
   old paths.
+
+### Ling-3.2-air
+
+- Experts 2560 x 768 on the cards' tiles (gate/up and down forms, a 512-expert plan) and a SwiGLU limited after the
+  activation (`NativeExpertLayout::swiglu_after`, the CPU pool's `SwiGlu::after`, the prompt GEMM's epilogue, the
+  shared expert's `dense_ops::swiglu_after`); the existing limit (before the activation) is unchanged.
+- Latent attention without query compression, a three-axis rotation (`mla::prep` / `query` take the H/W pair count),
+  cells to 262,144 (merges of 2 and 1 heads a block), and a prompt chunk's first cell apart from its rope positions.
+- Pictures at the checkpoint's centred positions (`Geometry::grid_centred`); the projector's mean/std and pixel
+  bounds when its file states them; the vision encoder takes a merger width other than 4E (Air's `linear_proj`, exact
+  GELU); Qwen-VL packs read as before.
+- Video: `VideoOptions::ling` (frame count, sizes, OpenCV's cubic resize, timestamps of the checkpoint's processor)
+  chosen by the session (`ModelSession::video_options`); Qwen's rules are the default.
+- Serve: a dialect may write text after each picture (`image_marker` / `image_suffix`, spliced like videos); Ling's
+  dialect writes Air's video text.
+- Prompt chunks of a dense-stack model whose experts are partly off the main card: up to 512 rows read through the
+  decode windows' hand-off (`TierExperts::handoff_rows`, such chunks never read beside windows); a longer chunk's
+  second-card experts are computed on the second card by the same FP4 products (`dense/tier_peer.cpp`,
+  `dense/chunk_experts.hpp`) instead of being staged through host memory. Every expert on one card: unchanged.
+- Converter: block-FP8 checkpoints (`weight_scale_inv`) read as Q8_0 and as NVFP4 experts; `--requant-dense-q6k` covers
+  ling3's own projections (from the pack's values) and `--requant-head-nvfp4` rounds a pack's head from the BF16
+  checkpoint head; the quality suite's `gen.py`
+  can write its corpus with a Basalt pack (`--basalt`) when vLLM cannot run the checkpoint.
 
 ## Keeping up with Basalt
 

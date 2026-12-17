@@ -34,6 +34,7 @@ struct GemmArgs {
     const int32_t* dst_ids;   // FLAT: output row r to dst row dst_ids[r] (null: r)
     float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
     float swiglu_limit;       // FLAT SWIGLU: optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit])
+    int swiglu_after;         // FLAT SWIGLU, with swiglu_limit: silu(gate) <= limit instead of gate (Ling 3.2)
     int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
 };
 
@@ -90,8 +91,9 @@ __device__ __forceinline__ float flat_gate(const GemmArgs& a, float g, float u, 
     if (a.swiglu_limit > 0.0f) {
         g *= s.x;
         u *= s.y;
-        g = fminf(g, a.swiglu_limit);
         u = fminf(fmaxf(u, -a.swiglu_limit), a.swiglu_limit);
+        if (a.swiglu_after) return __fmul_rn(fminf(__fdividef(g, 1.0f + expf(-g)), a.swiglu_limit), u) * s.z;
+        g = fminf(g, a.swiglu_limit);
         return __fmul_rn(__fdividef(g, 1.0f + expf(-g)), u) * s.z;
     }
     return swiglu_cap(g, u, s, a.cg, a.cu, inv_cg, inv_cu);

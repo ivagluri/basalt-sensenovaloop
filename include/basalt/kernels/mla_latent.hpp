@@ -21,7 +21,7 @@ namespace basalt::kernels::mla {
 constexpr int kLatent = 512;
 constexpr int kRope = 64;
 constexpr int kRow = kLatent + kRope;    ///< a cell's values
-constexpr int kMaxCells = 131072;        ///< the cells attend takes (2,048 chunks of 64, what its merge of 2 heads a block holds)
+constexpr int kMaxCells = 262144;        ///< the cells attend takes (4,096 chunks of 64, what its merge of 1 head a block holds)
 constexpr int kWindowRows = 8;           ///< the most rows a call runs in chunks (more: the tensor-core kernel)
 /// The rows attend runs at once over `max_cells` cells: kWindowRows up to 8,192 cells, fewer past it (the scratch of a
 /// launch stays that of 8 rows of 8,192 cells), 1 from 65,536 on.
@@ -50,11 +50,14 @@ struct Segs {
 /// kRow values a cell). eps: the norms' epsilon. cell_bytes: the bytes from a cell of `cache` to its next (a multiple of 16;
 /// 0: end to end, kRow * 2), as attend's.
 void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const float* kv_norm, float eps, const int32_t* pos,
-          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes = 0, Segs segs = {});
+          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes = 0, Segs segs = {},
+          int hw = 0);
 
-/// q: [T][heads][nope + kRope] (q_b's rows). qcur [T][heads][kRow]: k_b[h] . q_nope, then q_rope turned at pos[3 t].
+/// q: [T][heads][nope + kRope] (q_b's rows). qcur [T][heads][kRow]: k_b[h] . q_nope, then q_rope turned at pos[3 t]; with
+/// `hw` > 0 (an mRoPE map, prep's too) rope pair i < hw at pos[3 t + 1] (i even: H) or pos[3 t + 2] (i odd: W).
 /// k_b null: the caller's own product left the first kLatent of each row (a prompt's chunk), the turned part alone here.
-void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream);
+void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream,
+           int hw = 0);
 
 /// The scratch attend takes for calls of up to max_rows rows: floats.
 size_t attend_scratch_floats(int heads, int max_cells, int max_rows = kWindowRows);

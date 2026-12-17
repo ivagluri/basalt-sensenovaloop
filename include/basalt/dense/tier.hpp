@@ -14,6 +14,12 @@
 // layer's copies under the current layer's products), so a prompt's experts all run on the main card's FP4 products; a
 // prompt table per layer names each expert's place, its slot or its staging buffer.
 //
+// A short chunk (at most handoff_rows() rows) is not staged: its routed experts run where they are, as a decode window's do
+// (the main card's from the decode table, the others through the hand-off, kTierRows rows a ring), so a short read does
+// not wait for every expert off the card to cross the bus. The choice follows the chunk's rows alone, so a prompt's bits
+// do not depend on what runs beside it; such a chunk never reads beside windows (Session::prefill_beside_rows), which
+// share the hand-off.
+//
 // With every expert on the main card (off_card() false) none of this runs: the tables are the slots and nothing moves.
 #pragma once
 
@@ -24,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace basalt::dense {
 
@@ -34,6 +41,7 @@ public:
         int n_expert = 0, k = 0, width = 0, ff = 0;
         size_t blob = 0;      ///< one expert's bytes
         int device = 0;       ///< the main card
+        std::vector<float> limit{};   ///< per routed layer, its after-activation SwiGLU limit (Layer::exp_limit), or empty
     };
     ~TierExperts();
     /// `rows`: mapped, portable host rows [kTierPairs][width] the host's pairs land in (the rows the tier was opened with).
@@ -50,8 +58,9 @@ public:
     /// Before a decode window: the last window's choices through the tier's lookups and promotions, the copies the one
     /// before it carried landed and the tables written again (on `stream`) when the placement moved.
     bool begin_window(cudaStream_t stream, std::string& err);
-    /// After routed layer tl's router: the rows and choices of the pairs off the card to the host, and into the log.
-    void ring(int tl, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    /// After routed layer tl's router: the rows and choices of the pairs off the card to the host, and (`log`) into the
+    /// log the next window learns from (a prompt chunk's are not).
+    void ring(int tl, int rows, const float* x, const int32_t* ids, cudaStream_t stream, bool log = true);
     /// After the card's own pairs: the host's rows of layer tl into `out` (row r * k + slot); then the layer's event.
     void merge(int tl, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// Once the window is launched: each layer's queued copies go out behind its event and the last prompt's experts.
@@ -59,9 +68,23 @@ public:
     /// At the window's end: the choices' log to the host, for the next begin_window.
     void end_window(int rows, cudaStream_t stream);
 
-    /// Before a prompt chunk: every queued copy lands, the tables follow, and the first routed layers' staging starts.
-    /// Until prompt_end windows neither learn nor promote (the chunk's tables hold).
-    bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// The most rows a prompt chunk reads through the hand-off instead of staging.
+    static int handoff_rows();
+    /// Before a prompt chunk of `rows` rows: every queued copy lands, the tables follow, and (a chunk past handoff_rows())
+    /// the first routed layers' staging starts. Until prompt_end windows neither learn nor promote (the chunk's tables hold).
+    bool prompt_begin(cudaStream_t stream, int rows, std::string& err);
+    /// The open chunk reads its experts through the decode tables and the hand-off (ring / merge), not staged.
+    bool prompt_handoff() const;
+    /// A staged chunk's routed layer tl has experts on a second card, which computes them (dense/tier_peer.hpp).
+    bool prompt_peer(int tl) const;
+    /// After layer tl's router and token planes: the pairs grouped by the host, the main card's into bounds / tok / dst
+    /// (moe::group's form, the second card's experts left out), and the second card's share started.
+    void prompt_split(int tl, int rows, const int32_t* ids, const void* a4x, size_t a4x_bytes, const float* gsx,
+                      int32_t* bounds, int32_t* tok, int32_t* dst, cudaStream_t stream);
+    /// After the main card's products: the second card's rows into their pair rows of y (FP16 [pairs][width]).
+    void prompt_join(int tl, uint16_t* y, cudaStream_t stream);
+    /// The second card's bytes for its prompt share (core::ExpertTierSpec::peer_prefill_reserve_bytes).
+    static uint64_t peer_prompt_bytes(const Spec& spec);
     /// Once the chunk's layers are all enqueued.
     void prompt_end();
     /// Before routed layer tl's experts in a chunk: its staging has landed (on `stream`).

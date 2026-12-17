@@ -48,6 +48,7 @@ struct ExpertTierSpec {
         int gu_type = 0, d_type = 0;
         uint64_t offset = 0, blob_bytes = 0;
         float clamp = 0;          ///< the SwiGLU clamp of the layer's experts (0: none)
+        bool clamp_after = false; ///< the clamp caps silu(gate), not the gate (Ling 3.2's experts; NativeFmt::swiglu_after)
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU

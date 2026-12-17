@@ -25,8 +25,41 @@ int64_t nvdec_need(int64_t px) { return px * 3 / 2 * 40 * 2 + (64ll << 20); }
 
 }  // namespace
 
+namespace {
+
+double ling_rate(double src_fps) { return std::min(std::max(src_fps > 0 ? src_fps : 24.0, 1.0), 240.0); }
+
+// Ling 3.2's image smart_resize (factor 32): Python round() ties to even, then the area bounded
+Size ling_resize(double h, double w, double min_px, double max_px) {
+    constexpr double f = 32;
+    if (std::max(h, w) / std::min(h, w) > 200) return {0, 0};
+    double hb = std::nearbyint(h / f) * f, wb = std::nearbyint(w / f) * f;
+    if (hb * wb > max_px) {
+        const double beta = std::sqrt(h * w / max_px);
+        hb = std::max(f, std::floor(h / beta / f) * f);
+        wb = std::max(f, std::floor(w / beta / f) * f);
+    } else if (hb * wb < min_px) {
+        const double beta = std::sqrt(min_px / (h * w));
+        hb = std::ceil(h * beta / f) * f;
+        wb = std::ceil(w * beta / f) * f;
+    }
+    return {(int) wb, (int) hb};
+}
+
+}  // namespace
+
 std::vector<int64_t> sample_indices(int64_t total, double src_fps, const VideoOptions& o) {
     if (total <= 0) return {};
+    if (o.ling) {   // v1_smart_nframes and v1_sample_frames("sequence")
+        const double rate = ling_rate(src_fps);
+        const int64_t cap = std::max<int64_t>(1, std::min<int64_t>(o.max_frames, total) / 2 * 2);
+        const double want = std::min({std::max(1.0, (double) total / rate * o.fps), (double) cap, (double) total});
+        const int64_t n = (int64_t) want;
+        std::vector<int64_t> idx((size_t) n);
+        const double step = n > 1 ? (double) (total - 1) / (double) (n - 1) : 0;
+        for (int64_t i = 0; i < n; ++i) idx[(size_t) i] = i == n - 1 && n > 1 ? total - 1 : (int64_t) ((double) i * step);
+        return idx;
+    }
     if (!(src_fps > 0)) src_fps = 24.0;
     // int(total / fps * target): the reference truncates
     int64_t n = (int64_t) ((double) total / src_fps * o.fps);
@@ -41,6 +74,18 @@ std::vector<int64_t> sample_indices(int64_t total, double src_fps, const VideoOp
 
 Size fit_video(int frames, int w, int h, const VideoOptions& o) {
     if (frames <= 0 || w <= 0 || h <= 0 || o.max_tokens <= 0 || o.group_tokens <= 0) return {0, 0};
+    if (o.ling) {   // v1_fetch_video's size, then the image processor's own bounds (factor 32, 4096 to 4194304 pixels)
+        const double max_px = std::max((double) o.max_tokens * 2048.0 / frames, (double) (int) (o.min_frame_pixels * 1.05));
+        Size s = ling_resize(h, w, o.min_frame_pixels, max_px);
+        if (s.w == 0) return s;
+        s = ling_resize(s.h, s.w, 4096, 4194304);
+        while ((s.w / 32) * (s.h / 32) > o.group_tokens) {   // one group is one encoder picture
+            const Size t = ling_resize(s.h, s.w, 0, (double) o.group_tokens * 1024);
+            if (t.w == s.w && t.h == s.h) break;
+            s = t;
+        }
+        return s;
+    }
     constexpr int f = 32;
     double hh = h, ww = w;
     if (h < f || w < f) {   // a frame under one merged token is scaled up first, aspect kept
@@ -91,6 +136,39 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
         out.push_back((a + b) / 2);
     }
     return out;
+}
+
+std::vector<double> ling_group_times(int64_t n, int64_t total, double src_fps) {
+    std::vector<double> out;
+    if (n <= 0 || total <= 0) return out;
+    const double rate = (double) n / (double) total * ling_rate(src_fps);
+    for (int64_t k = 0; k < (n + 1) / 2; ++k) out.push_back((double) k / rate);
+    return out;
+}
+
+void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, const float mean[3],
+                    const float std[3], std::vector<float>& out) {
+    const int P = g.patch, m = g.merge, gx = canvas.w / P, gy = canvas.h / P, groups = (n + 1) / 2;
+    const size_t frame = (size_t) canvas.w * canvas.h * 3, row = (size_t) 3 * 2 * P * P;
+    out.resize((size_t) groups * gx * gy * row);
+    size_t r = 0;
+    for (int t = 0; t < groups; ++t) {
+        const uint8_t* fr[2] = {&frames[(size_t) (2 * t) * frame], &frames[(size_t) std::min(2 * t + 1, n - 1) * frame]};
+        for (int yb = 0; yb < gy; yb += m)
+            for (int xb = 0; xb < gx; xb += m)
+                for (int dy = 0; dy < m; ++dy)
+                    for (int dx = 0; dx < m; ++dx, ++r) {
+                        float* d = &out[r * row];
+                        const int y0 = (yb + dy) * P, x0 = (xb + dx) * P;
+                        for (int c = 0; c < 3; ++c)
+                            for (int k = 0; k < 2; ++k)
+                                for (int ky = 0; ky < P; ++ky) {
+                                    const uint8_t* s = fr[k] + ((size_t) (y0 + ky) * canvas.w + x0) * 3 + c;
+                                    for (int kx = 0; kx < P; ++kx)
+                                        *d++ = ((float) s[(size_t) kx * 3] * (1.0f / 255.0f) - mean[c]) / std[c];
+                                }
+                    }
+    }
 }
 
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out) {
@@ -471,7 +549,7 @@ private:
             for (int r = 1; r < h; ++r)   // row 0 is in place; a row's source and destination can overlap
                 std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
         img.rgb.resize((size_t) w * h * 3);
-        const Image c = video_frame_to_canvas(img, V.canvas);
+        const Image c = V.cv_cubic ? resize_cv_cubic(img, V.canvas.w, V.canvas.h) : video_frame_to_canvas(img, V.canvas);
         std::memcpy(&V.frames[j.slot * c.rgb.size()], c.rgb.data(), c.rgb.size());
         return "";
     }
@@ -568,6 +646,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     out.total = total;
     out.fps = fps;
     out.indices = sample_indices(total, fps, o);
+    out.cv_cubic = o.ling;
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.

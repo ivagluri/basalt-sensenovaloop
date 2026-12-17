@@ -227,6 +227,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         basalt::vision::VideoOptions vo;
         const basalt::vision::Geometry geo;
         vo.group_tokens = geo.max_tokens;
+        if (session().reads_patches()) session().video_options(vo);   // the model's rules; the request's words over them
         basalt::vision::Video v;
         const auto te = Clock::now();
         if (!session().reads_patches()) fail = "this model reads no video";
@@ -234,7 +235,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
         } else {
             std::vector<float> patches, rows;
-            basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+            if (vo.ling) basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, vo.mean, vo.std, patches);
+            else basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
             const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
             if (groups <= 0) {
@@ -254,7 +256,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (fail.empty())
                     replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
                                       std::to_string(ms_since(te)) + " " +
-                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
+                                      basalt::vision::times_text(vo.ling ? basalt::vision::ling_group_times((int64_t) v.indices.size(), v.total, v.fps)
+                                                                         : basalt::vision::group_times(v.indices, v.fps)));
             }
         }
     } else {

@@ -186,6 +186,18 @@ class Q6KRequantTest(unittest.TestCase):
         self.assertLess(np.sqrt(((deq - x) ** 2).mean()), 0.02 * x.std())
         self.assertLess((deq == 0).mean(), 0.06)
 
+    def test_ling3_targets(self):
+        q8 = {"type": "Q8_0", "shape": [2560, 4096]}
+        for n in ("blk.3.ssm_f.weight", "blk.3.ssm_g.weight", "blk.5.attn_kv_a_mqa.weight", "blk.0.ffn_gate.weight"):
+            self.assertEqual(S.q6k_target(n, q8, "ling3"), "", n)          # a ling3 pack's own, from its values
+            self.assertIsNone(S.q6k_target(n, q8), n)                       # other packs keep them
+        for n in ("blk.3.attn_q.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight"):
+            self.assertIsNone(S.q6k_target(n, q8, "ling3"), n)              # joined in one Q8_0 product by the loader
+            self.assertIsNotNone(S.q6k_target(n, q8), n)
+        self.assertEqual(S.q6k_target("blk.3.ssm_out.weight", q8, "ling3"), S.q6k_target("blk.3.ssm_out.weight", q8))
+        self.assertIsNone(S.q6k_target("blk.5.attn_k_b.weight", {"type": "Q8_0", "shape": [128, 16384]}, "ling3"))
+        self.assertIsNone(S.q6k_target("output.weight", {"type": "Q8_0", "shape": [2560, 157184]}, "ling3"))
+
     def test_gdn_head_order(self):
         src = S.gdn_block_source()
         self.assertEqual(sorted(src), list(range(48)))
@@ -226,6 +238,52 @@ class Q6KRequantTest(unittest.TestCase):
             self.assertEqual(g[tb["offset"]:tb["offset"] + tb["bytes"]], qb)
             deq = self.dequant(g[ta["offset"]:ta["offset"] + ta["bytes"]]).reshape(a.shape)
             self.assertLess(np.sqrt(((deq - a) ** 2).mean()), 0.03 * a.std())
+
+    def test_head_nvfp4(self):
+        import checkpoint_qwen35 as Q
+        rng = np.random.default_rng(9)
+        rows, K = 256, 128
+        h = (rng.standard_normal((rows, K)) * 0.05).astype(np.float32)
+        u16 = (h.view(np.uint32) >> 16).astype("<u2")                       # the BF16 head
+        h = (u16.astype(np.uint32) << 16).view(np.float32)
+        b = (rng.standard_normal((2, 256)) * 0.03).astype(np.float32)
+        qh, qb = S.q8_0(h), S.q8_0(b)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            w = ModelWriter(str(t / "base.basalt"))
+            w.add_bytes("dense", b"d" * 100)
+            offs = w.add_parts("gguf", [qb, qh], 32)
+            tens = {"blk.0.attn_q.weight": {"type": "Q8_0", "type_id": 8, "shape": [256, 2], "bytes": len(qb), "offset": offs[0]},
+                    "output.weight": {"type": "Q8_0", "type_id": 8, "shape": [K, rows], "bytes": len(qh), "offset": offs[1]}}
+            w.add_bytes("meta", json.dumps({"arch": "ling3", "tensors": tens}).encode())
+            w.close()
+            ck = t / "ck"
+            ck.mkdir()
+            raw = u16.tobytes()
+            head = json.dumps({"lm_head.weight": {"dtype": "BF16", "shape": [rows, K], "data_offsets": [0, len(raw)]}}).encode()
+            (ck / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", len(head)) + head + raw)
+            out = t / "out.basalt"
+            args = type("A", (), {"out": str(out), "requant_head_nvfp4": str(t / "base.basalt"), "checkpoint": str(ck),
+                                  "workers": 2, "force": False})
+            convert.requant_head(args)
+            m = ModelFile(str(out))
+            meta = json.loads(m.read("meta"))
+            self.assertEqual(m.read("dense"), b"d" * 100)
+            tw, ts, tq = (meta["tensors"][n] for n in ("output.weight", "output.scale", "blk.0.attn_q.weight"))
+            self.assertEqual((tw["type"], tw["type_id"], tw["bytes"]), ("NVFP4_PLANES", 45, rows * K // 2 + rows * K // 16))
+            self.assertEqual((ts["type"], ts["shape"], ts["bytes"]), ("F32", [1], 4))
+            g = m.read("gguf")
+            self.assertEqual(g[tq["offset"]:tq["offset"] + tq["bytes"]], qb)   # the rest as it was
+            gs = np.frombuffer(g[ts["offset"]:ts["offset"] + 4], "<f4")[0]
+            self.assertEqual(gs, Q.fp4q_global(float(np.abs(h).max())))
+            codes, sc = Q.fp4q_rows(h, gs)                                       # the converter's own rounding, bytewise
+            self.assertEqual(g[tw["offset"]:tw["offset"] + tw["bytes"]], codes.tobytes() + Q.nvfp4_scale_tiles(sc).tobytes())
+            bad = type("A", (), dict(vars(args), out=str(t / "bad.basalt")))
+            raw2 = bytearray(raw)
+            raw2[0:2] = (np.array([h[0, 0] + 1.0], np.float32).view(np.uint32) >> 16).astype("<u2").tobytes()
+            (ck / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", len(head)) + head + bytes(raw2))
+            with self.assertRaises(SystemExit):                                  # not the pack's head
+                convert.requant_head(bad)
 
     def test_pack_rewrite_preserves_own_section_tensors(self):
         rng = np.random.default_rng(7)

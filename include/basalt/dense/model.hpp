@@ -99,6 +99,9 @@ struct Layer {
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
     /// >= 0: the layer's experts are where a TierExperts keeps them (its routed layer tier_layer; `experts` null)
     int tier_layer = -1;
+    /// > 0: the layer's SwiGLU caps silu(gate) at it and clamps up to +-it (Geometry::swiglu_limits): the routed
+    /// experts' and the shared expert's
+    float exp_limit = 0.0f, shexp_limit = 0.0f;
     bool routed() const { return experts != nullptr || tier_layer >= 0; }
 };
 
@@ -179,6 +182,9 @@ struct Geometry {
     int moe_groups = 1, moe_groups_used = 1;
     /// The shared expert is gated by a sigmoid of its own router row (false: added as it is, the router then E rows).
     bool moe_shared_gate = true;
+    /// Per stored layer, the SwiGLU limits of its routed and shared experts, applied after the activation: silu(gate)
+    /// capped, up clamped (Ling 3.2's last layers). Empty: none (every other model).
+    std::vector<float> exp_limit, shexp_limit;
     /// The shared expert's width (0: n_ff); n_ff is then the dense layers' FFN, the widest.
     int moe_shared_ff = 0;
     int shared_ff() const { return moe_shared_ff > 0 ? moe_shared_ff : n_ff; }
@@ -197,6 +203,10 @@ struct Geometry {
     /// An image's merged rows take M-RoPE grid positions (t, row, column) and the text after it resumes past the grid;
     /// false: one position a row, as text.
     bool grid_positions = true;
+    /// With grid_positions: an image's rows at Ling 3.2's centred ("body-diagonal") positions, (t, h, w) = (p, p + r -
+    /// (ny - 1) / 2, p + c - (nx - 1) / 2) for merged row r and column c, the text after it at p + 1; false: Qwen-VL's grid
+    /// (p, p + r, p + c), the text after it at p + max(nx, ny)
+    bool grid_centred = false;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
@@ -206,6 +216,9 @@ struct Geometry {
     /// Mixer::Mla: the query's low rank (0: none), the latent's rank, each head's unrotated and rotated query/key dims and its
     /// value dims; the rotary (theta, mla_rope dims) turns pairs (2i, 2i + 1).
     int mla_q_rank = 0, mla_kv_rank = 0, mla_nope = 0, mla_rope = 0, mla_v = 0;
+    /// MLA's mRoPE map (Ling 3.2): its first mla_mrope_hw rope pairs turn by the H (even pair) and W (odd) positions, the
+    /// rest by T; 0: every pair by T (positions of text rows are the same on all three axes, so text gives the same bits)
+    int mla_mrope_hw = 0;
     float mla_theta = 0.0f;
     std::vector<Mixer> kinds;            ///< per layer visit
     /// A looped model: per layer visit (the layers a token runs through, in order; n_layers of them) the stored layer whose

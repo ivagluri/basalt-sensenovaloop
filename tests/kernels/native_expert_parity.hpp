@@ -87,6 +87,7 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
 int check_q5_1_min(cudaStream_t s);
 int check_bf16_embd(cudaStream_t s);
 int check_cpu_pair(int gu, int dn, int seed);
+int check_ling3_air();
 int check_q6k_embd(cudaStream_t s);
 int check_q8_embd_hot(cudaStream_t s);
 int check_q8k_quant();

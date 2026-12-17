@@ -186,6 +186,7 @@ struct ChunkScratch {
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
+    int32_t* cell0 = nullptr;                     // MLA: {the chunk's first cell, 0} (its rope positions are pos's)
 };
 
 struct SessionState;
@@ -495,9 +496,8 @@ bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok,
                std::string& err, const int32_t* pos3 = nullptr);
 
 
-// A block drafter whose layers attend the whole context keeps its rings in the KV pool for a model that opts in
-// (Options::drafter_cells), cell p at position p (init_state;
-// kv_floor_shape and pool_position_bytes count them so).
+// A block drafter whose layers attend the whole context keeps its rings in the KV pool, cell p at position p, for a model
+// that opts in (Options::drafter_cells): init_state makes them, kv_floor_shape and pool_position_bytes count them.
 inline bool pooled_rings(const Options& o, const BlockDrafter& bd) {
     return o.kv_pool && o.drafter_cells && o.layer_begin == 0 && o.drafter == Drafter::Block && bd.whole_context(o.max_context);
 }

@@ -253,7 +253,7 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
         stq_rows(isa, f.gu_type, blob + (m ? f.up_off : 0), ne, ap, nt, vp, r0, r1);
         for (int t = 0; t < nt; ++t) exl3_finish(isa, s.v[m][t], svh[m], r0, r1);
     }
-    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu, f.swiglu_after};
     for (int t = 0; t < nt; ++t)
         for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(glu, s.v[0][t][r], s.v[1][t][r]);
 }
@@ -345,7 +345,7 @@ void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
     const uint8_t* vec = blob + f.bytes - f.tail;
     const uint8_t* svh_g = vec + 2 * ne;
     const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
-    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu, f.swiglu_after};
     for (int t = 0; t < nt; ++t) {
         exl3_finish(isa, g_buf[t], svh_g, 0, nf);
         exl3_finish(isa, u_buf[t], svh_u, 0, nf);

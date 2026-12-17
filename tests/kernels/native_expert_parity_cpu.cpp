@@ -1,5 +1,7 @@
 #include "native_expert_parity.hpp"
 
+#include <tuple>
+
 namespace native_expert_parity_test {
 
 
@@ -560,6 +562,125 @@ int check_cpu_pair(int gu, int dn, int seed) {
 // random vectors of the model's width (dense, sparse, tied maxima, all-zero blocks, wide dynamic range).
 // One quantizer against ggml's reference: bitwise on random, sparse, tied, wide-range and all-zero-block vectors, and a
 // per-vector timing line.
+// The CPU tier's NVFP4 expert at Ling-3.2-air's geometry (hidden 2560, width 768): native_gu_rows / native_down_rows on
+// NT tokens against a double expert, with the SwiGLU unlimited, limited after the activation (min(silu(g), L) *
+// clamp(u, -L, L), Air's routed experts) and before it (silu(min(g, L)) * clamp(u, -L, L)). On the unrounded x within
+// the q8_0 rounding (rel < 3e-2), and on the CPU's own q8_0 x and h within float order (rel < 1e-5); the two limited
+// forms differ.
+int check_ling3_air() {
+    constexpr int64_t AH = 2560, AF = 768;
+    int failures = 0;
+    std::vector<std::vector<float>> outs;
+    for (const auto& [name, limit, after] : {std::tuple<const char*, float, bool>{"unlimited", 0.f, false},
+                                             {"limited after silu", 2.f, true}, {"limited before silu", 2.f, false}}) {
+        cpu::NativeFmt f;
+        std::string err;
+        if (!cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, AH, AF, f, err, limit)) {
+            std::printf("ling3 air: %s\n", err.c_str());
+            return failures + 1;
+        }
+        f.swiglu_after = after;
+        // the blob: random rows at the pack's magnitudes (synthetic_nvfp4_blob's, at this geometry)
+        std::vector<uint8_t> blob(f.bytes);
+        std::mt19937 rng(5);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        const float sgu = 4e-5f, sd = 9e-5f;
+        auto quant = [&](float scale, int64_t rows, int64_t cols, uint8_t* dst) {
+            std::vector<float> w((size_t) (rows * cols));
+            for (int64_t r = 0; r < rows; ++r) {
+                const float rs = 0.05f * (0.5f + (float) (r % 7) / 7.0f) / scale;
+                for (int64_t c = 0; c < cols; ++c) w[(size_t) (r * cols + c)] = rs * nd(rng);
+            }
+            ggml_quantize_chunk(GGML_TYPE_NVFP4, w.data(), dst, 0, rows, cols);
+        };
+        quant(sgu, AF, AH, blob.data());
+        quant(sgu, AF, AH, blob.data() + f.up_off);
+        quant(sd, AH, AF, blob.data() + f.down_off);
+        const float sc[4] = {sgu, sgu, sd, 0.f};
+        std::memcpy(blob.data() + f.bytes - f.tail, sc, sizeof sc);
+        const auto* tt = ggml_get_type_traits(GGML_TYPE_NVFP4);
+        std::vector<float> G((size_t) AF * AH), U((size_t) AF * AH), D((size_t) AH * AF);
+        for (int64_t r = 0; r < AF; ++r) {
+            tt->to_float(blob.data() + r * f.gu_row, G.data() + r * AH, AH);
+            tt->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * AH, AH);
+        }
+        for (int64_t r = 0; r < AH; ++r) tt->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * AF, AF);
+        std::vector<float> x((size_t) NT * AH);
+        for (auto& v : x) v = nd(rng);
+        const auto swiglu = [&](double g, double u) {
+            if (limit <= 0.f) return g / (1.0 + std::exp(-g)) * u;
+            const double L = limit, uc = std::min(std::max(u, -L), L);
+            if (after) return std::min(g / (1.0 + std::exp(-g)), L) * uc;
+            const double gc = std::min(g, L);
+            return gc / (1.0 + std::exp(-gc)) * uc;
+        };
+        std::vector<float> ref((size_t) NT * AH), got((size_t) NT * AH);
+        int clamped = 0;
+        for (int k = 0; k < NT; ++k) {
+            std::vector<double> h(AF);
+            for (int64_t r = 0; r < AF; ++r) {
+                double g = 0, u = 0;
+                for (int64_t i = 0; i < AH; ++i) { g += (double) G[r * AH + i] * x[k * AH + i]; u += (double) U[r * AH + i] * x[k * AH + i]; }
+                g *= sc[0];
+                u *= sc[1];
+                h[r] = swiglu(g, u);
+                clamped += h[r] != g / (1.0 + std::exp(-g)) * u;
+            }
+            for (int64_t r = 0; r < AH; ++r) {
+                double o = 0;
+                for (int64_t i = 0; i < AF; ++i) o += (double) D[r * AF + i] * h[i];
+                ref[k * AH + r] = (float) (o * sc[2]);
+            }
+        }
+        std::vector<std::vector<uint8_t>> act(NT, std::vector<uint8_t>(cpu::kNativeActBytes));
+        std::vector<std::vector<uint8_t>> hqv(NT, std::vector<uint8_t>(cpu::kNativeHBytes));
+        std::vector<std::vector<float>> ff(NT, std::vector<float>(AF));
+        const void* a[NT];
+        const void* hp[NT];
+        float* ffp[NT];
+        float* op[NT];
+        for (int k = 0; k < NT; ++k) {
+            cpu::native_quant_act(f, x.data() + k * AH, act[k].data());
+            a[k] = act[k].data();
+            ffp[k] = ff[k].data();
+            op[k] = got.data() + k * AH;
+            hp[k] = hqv[k].data();
+        }
+        cpu::native_gu_rows(f, blob.data(), a, NT, ffp, 0, (int) AF);
+        for (int k = 0; k < NT; ++k) cpu::native_quant_h(f, ff[k].data(), hqv[k].data());
+        cpu::native_down_rows(f, blob.data(), hp, NT, op, 0, (int) AH);
+        // gate / up on the CPU's own q8_0 x (the SwiGLU in double), down on its own q8_0 h: float order only
+        std::vector<float> ff_ref((size_t) NT * AF), ff_got((size_t) NT * AF), ref_q((size_t) NT * AH);
+        const auto* t8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        std::vector<float> xd(AH), hd(AF);
+        for (int k = 0; k < NT; ++k) {
+            t8->to_float(act[k].data(), xd.data(), AH);
+            t8->to_float(hqv[k].data(), hd.data(), AF);
+            for (int64_t r = 0; r < AF; ++r) {
+                double g = 0, u = 0;
+                for (int64_t i = 0; i < AH; ++i) { g += (double) G[r * AH + i] * xd[i]; u += (double) U[r * AH + i] * xd[i]; }
+                ff_ref[k * AF + r] = (float) swiglu(g * sc[0], u * sc[1]);
+                ff_got[k * AF + r] = ff[k][r];
+            }
+            for (int64_t r = 0; r < AH; ++r) {
+                double o = 0;
+                for (int64_t i = 0; i < AF; ++i) o += (double) D[r * AF + i] * hd[i];
+                ref_q[k * AH + r] = (float) (o * sc[2]);
+            }
+        }
+        const double e = rel(got, ref), eh = rel(ff_got, ff_ref), eq = rel(got, ref_q);
+        const bool bites = limit <= 0.f || clamped > 0;
+        const bool ok = e < 3e-2 && std::isfinite(e) && eh < 1e-5 && eq < 1e-5 && bites;
+        std::printf("ling3 air nvfp4 %ldx%ld, SwiGLU %-20s (%d of %ld h values limited): cpu rel %.2e, h vs its q8_0 x %.2e, "
+                    "out vs its q8_0 h %.2e  %s\n", (long) AH, (long) AF, name, clamped, (long) (NT * AF), e, eh, eq, ok ? "ok" : "FAIL");
+        failures += ok ? 0 : 1;
+        outs.push_back(got);
+    }
+    const bool apart = outs[1] != outs[2];
+    std::printf("ling3 air: limited after != limited before: %s\n", apart ? "ok" : "FAIL");
+    return failures + (apart ? 0 : 1);
+}
+
 int check_q8k_one(const char* tag, void (*quant)(const float*, void*, int64_t)) {
     const auto* tr = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
     const size_t bytes = ggml_row_size(GGML_TYPE_Q8_K, H);

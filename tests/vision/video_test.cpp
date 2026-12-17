@@ -215,11 +215,63 @@ int parity(const std::string& clip, const std::string& dir) {
     compare(p, "reference frames");
     return failures ? 1 : 0;
 }
+// Ling 3.2's rules (VideoOptions::ling): the numbers of its own bailingmm_utils_video.py (v1_sample_video,
+// smart_resize, its frame times) and of OpenCV 5.1's resize(INTER_CUBIC) on a formula picture, its own code
+// (cv2.ipp.setUseIPP(False): with Intel IPP, as x86 wheels run it, 5% of the values differ by one level).
+void ling_rules() {
+    VideoOptions o;
+    o.ling = true;
+    o.max_frames = 32;
+    o.max_tokens = 4608;
+    struct S { int64_t total; double fps; const char* idx; std::vector<double> ts; };
+    const S cases[] = {
+        {25, 10.0, "0,6,12,18,24", {0.0, 0.5, 1.0}},
+        {240, 30.0, "0,15,31,47,63,79,95,111,127,143,159,175,191,207,223,239", {0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5}},
+        {3, 30.0, "0", {0.0}},
+        {61, 24.0, "0,15,30,45,60", {0.0, 0.5083333333333333, 1.0166666666666666}},
+        {7, 2.0, "0,1,2,3,4,6", {0.0, 0.5833333333333334, 1.1666666666666667}},
+    };
+    for (const S& c : cases) {
+        const std::vector<int64_t> idx = sample_indices(c.total, c.fps, o);
+        const std::string at = std::to_string(c.total) + " frames at " + std::to_string((int) c.fps) + " fps";
+        check(join(idx) == c.idx, "ling: " + at + " sample " + c.idx);
+        check(ling_group_times((int64_t) idx.size(), c.total, c.fps) == c.ts, "ling: " + at + ": the processor's group times");
+    }
+    const std::vector<int64_t> long_clip = sample_indices(100000, 30.0, o);
+    check(long_clip.size() == 32 && long_clip[1] == 3225 && long_clip.back() == 99999, "ling: a long clip samples 32 (truncated)");
+    struct C { int n, w, h, ow, oh; };
+    for (const C& c : {C{4, 1920, 1080, 1920, 1088}, C{32, 1920, 1080, 704, 384}, C{1, 640, 480, 640, 480}, C{12, 100, 60, 288, 192},
+                       C{32, 3840, 2160, 704, 384}, C{5, 1280, 720, 1280, 704}}) {
+        const Size s = fit_video(c.n, c.w, c.h, o);
+        check(s.w == c.ow && s.h == c.oh, "ling: " + std::to_string(c.n) + " frames of " + std::to_string(c.w) + "x" + std::to_string(c.h) +
+                                              " -> " + std::to_string(c.ow) + "x" + std::to_string(c.oh));
+    }
+    Image img;
+    img.w = 53;
+    img.h = 37;
+    img.rgb.resize((size_t) 53 * 37 * 3);
+    for (int y = 0; y < 37; ++y)
+        for (int x = 0; x < 53; ++x)
+            for (int c = 0; c < 3; ++c) img.rgb[((size_t) y * 53 + x) * 3 + c] = (uint8_t) ((x * 37 + y * 91 + c * 53 + x * y * 7) % 256);
+    struct R { int w, h; long long sum, weighted; };
+    for (const R& r : {R{32, 32, 390632, 600778833}, R{96, 64, 2343976, 10821962038LL}, R{20, 11, 85403, 28245823}, R{53, 37, 748083, 2202294732LL}}) {
+        const Image out = resize_cv_cubic(img, r.w, r.h);
+        long long sum = 0, weighted = 0;
+        for (size_t i = 0; i < out.rgb.size(); ++i) {
+            sum += out.rgb[i];
+            weighted += (long long) out.rgb[i] * (long long) (i % 9973 + 1);
+        }
+        check(sum == r.sum && weighted == r.weighted, "ling: OpenCV's cubic resize to " + std::to_string(r.w) + "x" + std::to_string(r.h) +
+                                                          " (checksums " + std::to_string(sum) + ", " + std::to_string(weighted) + ")");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 3) return parity(argv[1], argv[2]);
     rules();
+    ling_rules();
     if (argc >= 2) fixture(argv[1]);
     return failures ? 1 : 0;
 }

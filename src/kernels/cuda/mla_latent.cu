@@ -40,6 +40,11 @@ __device__ __forceinline__ void turn(float a, float b, int i, float pos, float t
     ob = b * c + a * s;
 }
 
+// the position rope pair i of row t turns by: pos[3 t] (T), or for an mRoPE map's first hw pairs H (even pair) and W (odd)
+__device__ __forceinline__ float pair_pos(const int32_t* pos, int t, int i, int hw) {
+    return (float) pos[3 * t + (i < hw ? 1 + (i & 1) : 0)];
+}
+
 // row t's cache and its own cell there
 struct RowCells {
     uint8_t* cache;
@@ -71,7 +76,7 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict_
                                                         float eps, const int32_t* __restrict__ pos,
                                                         const int32_t* __restrict__ first, float theta,
                                                         float* __restrict__ q_out, uint8_t* __restrict__ cache,
-                                                        int64_t cell_bytes, Segs segs) {
+                                                        int64_t cell_bytes, Segs segs, int hw) {
     __shared__ float red[kThreads / 32];
     const int t = blockIdx.x, tid = threadIdx.x;
     const float* r = x + (size_t) t * ld;
@@ -88,7 +93,7 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const float* __restrict_
     for (int i = tid; i < kLatent; i += kThreads) cell[i] = __float2half_rn(lat[i] * ls * kv_norm[i]);
     if (tid < kRope / 2) {
         float a, b;
-        turn(lat[kLatent + 2 * tid], lat[kLatent + 2 * tid + 1], tid, (float) pos[3 * t], theta, a, b);
+        turn(lat[kLatent + 2 * tid], lat[kLatent + 2 * tid + 1], tid, pair_pos(pos, t, tid, hw), theta, a, b);
         cell[kLatent + 2 * tid] = __float2half_rn(a);
         cell[kLatent + 2 * tid + 1] = __float2half_rn(b);
     }
@@ -111,7 +116,7 @@ __device__ __forceinline__ float q8_dot(const uint8_t* row, const float* x, int 
 
 __global__ void __launch_bounds__(kThreads) query_kernel(const float* __restrict__ q, const uint8_t* __restrict__ k_b,
                                                          const int32_t* __restrict__ pos, float theta, int heads, int nope,
-                                                         float* __restrict__ qcur) {
+                                                         float* __restrict__ qcur, int hw) {
     extern __shared__ float qn[];   // the head's nope values
     const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
     const float* qh = q + ((size_t) t * heads + h) * (nope + kRope);
@@ -125,7 +130,7 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const float* __restrict
     }
     if (tid < kRope / 2) {
         float a, b;
-        turn(qh[nope + 2 * tid], qh[nope + 2 * tid + 1], tid, (float) pos[3 * t], theta, a, b);
+        turn(qh[nope + 2 * tid], qh[nope + 2 * tid + 1], tid, pair_pos(pos, t, tid, hw), theta, a, b);
         out[kLatent + 2 * tid] = a;
         out[kLatent + 2 * tid + 1] = b;
     }
@@ -229,17 +234,18 @@ __global__ void __launch_bounds__(128) heads_out_kernel(const float* __restrict_
 }  // namespace
 
 void prep(const float* x, int ld, int T, int q_rank, const float* q_norm, const float* kv_norm, float eps, const int32_t* pos,
-          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes, Segs segs) {
+          const int32_t* first, float theta, float* q_out, uint16_t* cache, void* stream, int64_t cell_bytes, Segs segs, int hw) {
     if (T <= 0) return;
     prep_kernel<<<T, kThreads, 0, (cudaStream_t) stream>>>(x, ld, q_rank, q_norm, kv_norm, eps, pos, first, theta, q_out,
                                                            reinterpret_cast<uint8_t*>(cache), cell_bytes > 0 ? cell_bytes : kRow * 2,
-                                                           segs);
+                                                           segs, hw);
 }
 
-void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream) {
+void query(const float* q, const void* k_b, const int32_t* pos, float theta, int T, int heads, int nope, float* qcur, void* stream,
+           int hw) {
     if (T <= 0) return;
     query_kernel<<<dim3((unsigned) heads, (unsigned) T), kThreads, (size_t) nope * sizeof(float), (cudaStream_t) stream>>>(
-        q, (const uint8_t*) k_b, pos, theta, heads, nope, qcur);
+        q, (const uint8_t*) k_b, pos, theta, heads, nope, qcur, hw);
 }
 
 size_t attend_scratch_floats(int heads, int max_cells, int max_rows) {
@@ -308,7 +314,8 @@ void attend(const float* qcur, const uint16_t* cache, const int32_t* first, int 
         if (hb == 16 && merge_fits<16>(n_ch)) merge_launch<16>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
         else if (merge_fits<8>(n_ch)) merge_launch<8>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
         else if (merge_fits<4>(n_ch)) merge_launch<4>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
-        else merge_launch<2>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);   // (kMaxCells' chunks fit)
+        else if (merge_fits<2>(n_ch)) merge_launch<2>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);
+        else merge_launch<1>(op, ml, first, t0, n, heads, n_ch, o_lat, s, segs);   // (kMaxCells' chunks fit)
     }
 }
 
