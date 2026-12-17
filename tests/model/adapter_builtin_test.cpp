@@ -81,6 +81,11 @@ int main(int argc, char** argv) {
 #else
     expect("minicpm5_moe", false);
 #endif
+#ifdef BASALT_MODEL_LING3
+    expect("ling3", true);
+#else
+    expect("ling3", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
