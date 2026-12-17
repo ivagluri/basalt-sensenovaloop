@@ -672,7 +672,7 @@ namespace {
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0) +
-           (m.o.drafter == Drafter::Block && m.w.dflash.whole_context(m.o.max_context) ? m.w.dflash.position_bytes() : 0);
+           (m.o.drafter == Drafter::Block && m.o.drafter_cells && m.w.dflash.whole_context(m.o.max_context) ? m.w.dflash.position_bytes() : 0);
 }
 uint64_t pool_spare(const Model& m, uint64_t reserve) {
     return reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context));

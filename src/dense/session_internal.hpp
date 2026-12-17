@@ -118,7 +118,7 @@ public:
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     // A drafter that attends the whole context keeps cell p of every ring at position p: its rings are cells (cells_bytes,
     // save_cells, restore_cells: a conversation's first `positions` cells), not running state.
-    bool ring_cells() const { return block_ && m_.w.dflash.whole_context(m_.o.max_context); }
+    bool ring_cells() const { return block_ && m_.o.drafter_cells && m_.w.dflash.whole_context(m_.o.max_context); }
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
     // Ring `p` of layer l (K or V): a ring of dctx_cap cells whole; a wider one (a layer of its own, longer window) the
     // slots of cells [pos - dctx_cap, pos), in one or two parts, so a restore gives that layer the others' context.
@@ -220,10 +220,11 @@ private:
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
     // The block drafter's context rows that wait: kept rows of batch windows, ctx_wait_ of them from position ctx_pos_ at
-    // the head of st_.dacc (the next window's rows land behind them, batch_take). A batch window that drafts nothing
-    // leaves them waiting while they and its rows (ctx_room_, set by batch_reserve around its settle) fit st_.dacc, so
-    // many conversations a row each write their drafter's context once in kWindow rounds, not every round. Every other
-    // way into the session writes them first (settle, running_state).
+    // the head of st_.dacc (the next window's rows land behind them, batch_take). With a drafter whose rings hold cells by
+    // position (ring_cells), a batch window that drafts nothing leaves them waiting while they and its rows (ctx_room_,
+    // set by batch_reserve around its settle) fit st_.dacc, so many conversations a row each write their drafter's
+    // context once in kWindow rounds, not every round. Every other way into the session writes them first (settle,
+    // running_state); any other drafter writes them every window.
     int ctx_wait_ = 0, ctx_room_ = 0;
     int64_t ctx_pos_ = 0;
     Result ctx_rows(int n);

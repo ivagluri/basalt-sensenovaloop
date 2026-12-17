@@ -26,7 +26,8 @@ const qwen35::Variant kVariant = [] {
     v.pretok = {"qwen2", program::tokenizer::pretok_qwen2};
     v.mtp_spec = 0;
     v.moe = true;
-    v.tier = true;   // the experts where core::ExpertTier keeps them: the card, pinned RAM, a second card (gpu-mode peer)
+    v.tier = true;
+    v.drafter_cells = true;   // the UBTree drafter's cells from the KV pool, parked with the conversation's   // the experts where core::ExpertTier keeps them: the card, pinned RAM, a second card (gpu-mode peer)
     v.validate = validate_meta;
     v.geometry = pack_geometry;
     return v;

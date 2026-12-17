@@ -22,7 +22,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     // (a drafter that attends the whole context: its rings too)
-    const bool ring_pool = block && pooled && m.w.dflash.whole_context(m.o.max_context);
+    const bool ring_pool = block && pooled && m.o.drafter_cells && m.w.dflash.whole_context(m.o.max_context);
     if (block) blockbytes = block_session_bytes(g, m.w.dflash, ring_pool);
     const bool alt = !pooled || m.sessions_made++ == 0;
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;

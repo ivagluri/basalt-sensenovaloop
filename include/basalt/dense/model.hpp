@@ -140,7 +140,8 @@ struct BlockDrafter {
     /// Cells layer l's context ring holds: its window's and a block's.
     int64_t ring_cells(size_t l) const { return (int64_t) layer_window(l) + 256; }
     /// Every layer attends the whole context of `max_context` cells (clamp_windows): cell p of a ring is position p, so
-    /// the rings are per-position caches as the model's own (backed, parked and restored by position).
+    /// the rings can be per-position caches as the model's own (backed, parked and restored by position, where the
+    /// model opts in: Options::drafter_cells).
     bool whole_context(int64_t max_context) const { return present && narrowest_window() >= max_context; }
     /// One cell of one ring (a layer's K or V), in bytes.
     uint64_t ring_row_bytes() const { return (uint64_t) n_kv * head_dim * 2; }
@@ -306,7 +307,12 @@ struct Options {
     /// A routed-expert model's dense matrices as Q8 planes for decode windows (copies, about the dense weights again).
     /// False: the windows read the Q8_0 blocks, and an expert tier has that room for more experts on the card (dense/tier.hpp).
     bool expert_planes = true;
-    std::string arch;                   ///< the architecture name, for messages
+    /// A block drafter that attends the whole context (BlockDrafter::whole_context) keeps its cells by position: with
+    /// the KV pool its rings are pool arrays, parked and restored with the conversation's cells, and a batch window that
+    /// drafts nothing leaves its context rows waiting (written together later). False: the rings are reserved whole,
+    /// kept in the running state and written every window, for any drafter.
+    bool drafter_cells = false;
+    std::string arch;                  ///< the architecture name, for messages
 };
 
 class Model;
