@@ -13,6 +13,7 @@ std::unique_ptr<model::ModelAdapter> make_adapter() {
         v.pretok = {"metaspace", program::tokenizer::whole_span, false, true, true};
         v.one_card = true;
         v.no_qk_norm = true;
+        v.byte_fallback_text = true;   // its tool markup's newline is a byte-fallback token
         v.mtp_spec = 0;
         v.validate = validate_meta;
         v.geometry = geometry;

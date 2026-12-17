@@ -22,6 +22,9 @@ struct ToolForm {
     bool json_args = false;
     /// With json_args: the model writes the argument keys sorted, so they come in that order, the required ones in place.
     bool sorted_args = false;
+    /// A byte-fallback token (<0xNN>) is text: its byte, so a trigger the tokenizer spells with one (a SentencePiece
+    /// newline) matches. Off: such tokens are never text, in the grammar's vocabulary and the script filter's.
+    bool byte_fallback_text = false;
 };
 
 /// The running model's form; a tool grammar is refused until a model set it.

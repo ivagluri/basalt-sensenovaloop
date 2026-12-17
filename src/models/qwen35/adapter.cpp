@@ -18,7 +18,11 @@ public:
         return variant_ ? variant_->pretok : PreTokenizer{"qwen35", program::tokenizer::pretok_qwen35};
     }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
-    program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f = program::qwen_tool_form();
+        f.byte_fallback_text = variant_ && variant_->byte_fallback_text;
+        return f;
+    }
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
     // kBatch rows
     int max_slots() const override { return kMaxRunning; }
