@@ -28,6 +28,8 @@ struct Variant {
     bool moe = false;                                 ///< routed experts (the qwen35moe layout: experts sections, _shexp tensors)
     bool no_qk_norm = false;                          ///< attention without q/k norms (no attn_q_norm / attn_k_norm)
     bool byte_fallback_text = false;                  ///< grammar::ToolForm::byte_fallback_text
+    /// A block drafter that attends the whole context keeps its cells by position (dense::Options::drafter_cells).
+    bool drafter_cells = false;
     std::string (*validate)(const GgufFile&) = nullptr;
     /// The dense stack's geometry from the pack (qwen35's geometry() and what the variant lays over it); empty err when whole.
     dense::Geometry (*geometry)(const GgufFile&, std::string& err) = nullptr;

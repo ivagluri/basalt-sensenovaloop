@@ -29,6 +29,7 @@ const qwen35::Variant kVariant = [] {
     v.moe = true;
     v.tier = true;   // the experts where core::ExpertTier keeps them: the card, pinned RAM, a second card (gpu-mode peer)
     v.no_qk_norm = true;
+    v.drafter_cells = true;   // the DSpark drafter's cells from the KV pool, parked with the conversation's
     v.validate = validate_meta;
     v.geometry = pack_geometry;
     return v;

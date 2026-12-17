@@ -457,7 +457,7 @@ Result Session::ctx_rows(int n) {
         return fail(m_.o.arch + ": the drafter's waiting context rows are not the ones before the window's");
     if (ctx_wait_ == 0) ctx_pos_ = pend_pos_;
     ctx_wait_ += n;
-    if (ctx_wait_ == 0 || (ctx_room_ > 0 && ctx_wait_ + ctx_room_ <= kWindow)) return {};
+    if (ctx_wait_ == 0 || (ctx_room_ > 0 && ring_cells() && ctx_wait_ + ctx_room_ <= kWindow)) return {};   // (rings by position alone)
     const int rows = ctx_wait_;
     ctx_wait_ = 0;
     if (!block_ctx_window(m_, st_, rows, ctx_pos_, err)) return fail(err);
