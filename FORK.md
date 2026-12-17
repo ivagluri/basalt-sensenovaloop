@@ -213,8 +213,20 @@ Basalt". The detail lives in the model's guide; this file keeps the steps short.
 
 ## What the fork changes in Basalt
 
-Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
-`tools/convert/checkpoint_sensenova_loop.py`. In shared code, each change is meant to be inert for the models Basalt ships:
+Each model keeps its own code in three places: the engine model, the server's template and the converter.
+
+| Model | Engine | Server | Converter |
+| --- | --- | --- | --- |
+| SenseNova-Loop-9B | `src/models/sensenova_loop` | `serve/models/sensenova_loop.py` | `tools/convert/checkpoint_sensenova_loop.py` |
+| LFM3 family | `src/models/lfm3` | `serve/models/lfm3.py` | `tools/convert/checkpoint_lfm3.py` |
+| MiniCPM5-15B-A2.5B | `src/models/minicpm5_moe` | `serve/models/minicpm5.py` | `tools/convert/checkpoint_minicpm5.py` |
+| Nanbeige 4.3 | `src/models/nanbeige` | `serve/models/nanbeige.py` | `tools/convert/checkpoint_nanbeige.py` |
+| Ling-3.0-tiny | `src/models/ling3` | `serve/models/ling3.py` | `tools/convert/checkpoint_ling3.py` |
+
+The rest is in code the models share with Basalt's own (mostly the dense stack, `src/dense`). Each change there is
+meant to be inert for the models Basalt ships. By the model that needed it:
+
+### SenseNova-Loop-9B
 
 - `src/dense`: a layer plan (layer visits over stored layers, each visit with its own KV and recurrent state) and
   two-stream hyper-connections around each sublayer (`src/kernels/cuda/mhc2.cu`); both are refused with experts or a
@@ -230,13 +242,19 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
 - `src/dense/session.cpp`: with MTP drafting, a prompt of one token no longer writes the drafter's KV one cell before
   the cache (a Basalt bug; this model always drafts with MTP, so it meets it on any one-token completion).
 - The converter: `--head q8`, F32 tensors kept as F32, and shards found through `model.safetensors.index.json`.
-- For MiniCPM5 (`src/models/minicpm5_moe`, `serve/models/minicpm5.py`, `tools/convert/checkpoint_minicpm5.py`):
-  `attn_qk_prepare` without q/k norms; in `src/dense` a sigmoid router with a correction bias (the shared
+### LFM3 family
+
+- `src/dense`: gated short convolutions, sliding-window attention and sandwich norms as layer kinds.
+- The vision encoder: an `lfm3_vl` tower.
+
+### MiniCPM5-15B-A2.5B
+
+- `attn_qk_prepare` without q/k norms; in `src/dense` a sigmoid router with a correction bias (the shared
   `router_select`), a shared expert added ungated, dense layers before the first expert layer, a prompt chunk's expert
   tile within `moe::group`'s 32,768 pairs (top-16), and a block drafter that drafts from its anchor row with a Markov
   head as its selector (DSpark); the tokenizer's `glm4` split after digit runs (`pretok_glm4_digits`); a tool grammar for
-  calls with nothing around them. Each is off for the models above.
-- MiniCPM5's experts off the card (`include/basalt/dense/tier.hpp`, `src/dense/tier.cpp`, `src/kernels/cuda/dense_ops_tier.cuh`):
+  calls with nothing around them. Each is off for every other model.
+- Its experts off the card (`include/basalt/dense/tier.hpp`, `src/dense/tier.cpp`, `src/kernels/cuda/dense_ops_tier.cuh`):
   a routed layer of the dense stack may take its experts from `core::ExpertTier` (Gemma 4's doorbell hand-off for decode
   windows, the CPU pool and a second card computing the rest; prompts stage them on the card), opted into by
   `qwen35::Variant::tier`; with the experts not all on the card the decode windows drop their Q8 planes of the dense
@@ -247,28 +265,31 @@ Model code in `src/models/sensenova_loop`, `serve/models/sensenova_loop.py` and
   (peer, experts in RAM and on the SSD, tiers pinned) and DeepSeek V4.1 Flash UD-IQ1_M (peer, RAM and SSD); GLM-5.3-Flash,
   which has no published pack, on its tiny test pack (`tools/convert/glm5next_tiny_pack.py`).
 
-- For Nanbeige (`src/models/nanbeige`, `serve/models/nanbeige.py`, `tools/convert/checkpoint_nanbeige.py`): the dense
-  stack repeats the whole layer stack with the output norm between passes; the qwen35 loader accepts Q4_K, Q5_K and
+### Nanbeige 4.3
+
+- The dense stack repeats the whole layer stack with the output norm between passes; the qwen35 loader accepts Q4_K, Q5_K and
   Q6_K projections (run on MMQ, as Q8_0); the converter's `Drafter` accepts a DFlash 2 drafter of only full-attention
-  layers; `--graft-gguf` copies a Nanbeige GGUF's blocks into a pack. Each is off for the models above.
-- For Ling (`src/models/ling3`, `serve/models/ling3.py`, `tools/convert/checkpoint_ling3.py`): the dense stack gains two
-  mixer kinds, KDA (GLM's KDA kernels, shared in place) and latent attention (`kernels/mla_latent`), grouped routing,
+  layers; `--graft-gguf` copies a Nanbeige GGUF's blocks into a pack. Each is off for every other model.
+
+### Ling-3.0-tiny
+
+- The dense stack gains two mixer kinds, KDA (GLM's KDA kernels, shared in place) and latent attention (`kernels/mla_latent`), grouped routing,
   1,536-wide expert tiles and a Q8_0 dense FFN pair. Hy4's tensor-core latent attention moved to
   `include/basalt/kernels/mla_mma.cuh` so both models launch the same kernel, and its head-major row map to
   `prefill::mmq::head_major`. The qwen35 loader zeroes the few bytes the prompt products read past a matrix whose rows
   are not whole 256 values (no existing pack has one). Other packs' greedy ids are the same as before it (11 packs
   against the production image; Hy4's hybrid pack, with experts in RAM and on the SSD, differs run to run on either
   build).
-- For Ling's UBTree drafter: the block drafter's tree runs through KDA and latent attention (the batch kernels read a
+- Its UBTree drafter: the block drafter's tree runs through KDA and latent attention (the batch kernels read a
   segment's tree; a lone window of two rows or more on such a model runs as a one-segment batch window), the converter's
   `Drafter` takes the model's embedding name and UBTree class from its plan, and a model with no attention layers gets
   the drafter's prompt scratch. One change reaches every UBTree pack: a batch window now runs a draft as a tree only
   where its rows branch, as a lone window does. Before, a draft the session had turned into a chain (a tree that was
   nearly one path) still ran with the tree's masks in a batch window. LFM3, MiniCPM5, Nanbeige and SenseNova write the
-  same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run. Serve gains a draft rule a
-  model opts into (`ModelSession::solo_draft_arms`, `SoloSpecPolicy` in `src/program/serve/batch_plan.hpp`): a lone
-  conversation drafts only while its drafts pay at its depth. Only Ling turns it on. Two changes reach every dense
-  model whose block drafter attends the whole context (MiniCPM5's DSpark, Nanbeige's DFlash2, Ling's UBTree): the
+  same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run.
+- Serve gains a draft rule a model opts into (`ModelSession::solo_draft_arms`, `SoloSpecPolicy` in `src/program/serve/batch_plan.hpp`): a lone
+  conversation drafts only while its drafts pay at its depth. Only Ling turns it on.
+- Two changes reach every dense model whose block drafter attends the whole context (MiniCPM5's DSpark, Nanbeige's DFlash2, Ling's UBTree): the
   drafter's cells come from the KV pool by position and are parked and restored with the conversation's cells, not
   reserved and checkpointed whole; and a batch window that drafts nothing lets its context rows wait, written together
   once in 31 rounds.
