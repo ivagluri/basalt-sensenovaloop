@@ -307,6 +307,36 @@ production: the build and the full test suite, the smoke test of every pack agai
 models' greedy references and KLD gate, and the serving check of the production configuration against the current
 production image. Upstream commits are not cherry-picked, and upstream is not merged in between releases.
 
+### Drift checks at a sync
+
+Most of what the fork keeps apart from upstream fails loudly when upstream moves: a conflict, a build error, a test.
+The places below don't, so each sync goes through them by hand. `OLD..NEW` is the upstream range the sync takes.
+
+1. **The adapter interface.** `git diff OLD..NEW -- include/basalt/model/adapter.hpp`. LFM3, MiniCPM5 and Ling have
+   adapters of their own (`src/models/{lfm3,minicpm5_moe,ling3}/adapter.cpp`) and inherit nothing from qwen35's, so a
+   new or changed method compiles without them and quietly takes the default. For each one qwen35's adapter overrides,
+   add the right version to those three. SenseNova and Nanbeige go through `qwen35::make_variant_adapter` and inherit
+   qwen35's answer: check it is right for a looped stack and for Nanbeige's repeated one. Due at the next sync:
+   `kv_formats()` (#2595: LFM3 and MiniCPM5 fp16 and int8, Ling fp16) and `plan_memory()` (#2604).
+2. **Copied upstream code.** The dense stack's expert tier (`src/dense/tier.cpp`, `src/kernels/cuda/dense_ops_tier.cuh`)
+   is a copy of Gemma 4's hand-off. `git log OLD..NEW -- src/models/gemma4/experts.cpp src/models/gemma4/kernels/glue.cu`:
+   carry any fix there into the copy.
+3. **Moved upstream code.** Upstream edits to these land as rename or delete conflicts, to be redone by hand in the
+   file the code now lives in: GLM-5-Next's KDA kernels (`src/models/glm5next/kernels/kda*` -> `src/kernels/cuda/kda*.cu`,
+   `include/basalt/kernels/kda*.hpp`), Hy4-flash's tensor-core latent attention (`src/models/hy4flash/kernels/mla.cu` ->
+   `include/basalt/kernels/mla_mma.cuh`) and the vision encoder (`src/vision/encoder_cuda.cu` ->
+   `src/vision/encoder_cuda_impl.cuh`).
+4. **Lists kept by hand, one entry per fork model.** `BASALT_BUILTIN_MODELS` (`cmake/models.cmake`), the dense stack's
+   `if(BASALT_MODEL_...)` in `cmake/model_libs.cmake` and `cmake/programs.cmake`, the model lists in `data/flags.toml`
+   (then `tools/flags/gen.py`: an upstream model added to the built-in list moves every flag's bits),
+   `VARIANTS` in `tools/check_model_layering.py` and the `case` in `tools/check_model_layering.sh` (the two must agree).
+5. **Fork changes in shared code stay off for upstream's models.** Each is behind a switch only fork models turn on:
+   `qwen35::Variant` (`one_card`, `no_qk_norm`, `tier`, `byte_fallback_text`, `drafter_cells`, `pretok`, `geometry`),
+   `ModelSession::solo_draft_arms` (on for KDA layers with a block drafter), and the dense stack's layer kinds (KDA,
+   latent attention, short convolutions), which only fork packs carry. A model upstream adds on qwen35's adapter or the
+   dense stack must come up with none of them on. New fork work in shared code follows the same rule: a switch, off by
+   default, and the greedy ids of upstream's packs unchanged.
+
 ## Licences and credits
 
 Basalt is MIT. SenseNova-Loop-9B is Apache-2.0 (SenseTime / OpenSenseNova); the implementation follows the checkpoint's
