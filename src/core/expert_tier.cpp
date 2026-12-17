@@ -465,6 +465,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
+        f.swiglu_after = el.clamp_after;
         fmt_.push_back(f);
     }
     // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.
@@ -487,6 +488,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 f.gate_softcap = el.gate_softcap;
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
+                f.swiglu_after = el.clamp_after;
                 fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] = f;
             }
         }

@@ -162,8 +162,9 @@ __device__ __forceinline__ float swiglu(const NativeExpertLayout& L, float g, fl
         return __fmul_rn(__fmul_rn(cg * tanhf(g / cg), 1.0f / (1.0f + expf(-g))), cu * tanhf(u / cu));
     }
     if (L.swiglu_limit > 0.0f) {
-        const float gl = fminf(g, L.swiglu_limit);
         const float ul = fmaxf(fminf(u, L.swiglu_limit), -L.swiglu_limit);
+        if (L.swiglu_after) return __fmul_rn(fminf(g / (1.0f + expf(-g)), L.swiglu_limit), ul);
+        const float gl = fminf(g, L.swiglu_limit);
         return __fmul_rn(gl / (1.0f + expf(-gl)), ul);
     }
     return __fmul_rn(g / (1.0f + expf(-g)), u);

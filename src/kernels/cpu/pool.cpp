@@ -577,7 +577,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         const int nbk = (int) (jf.n_embd / 64);
         q2_rows_any(j.blob, jf.gu_row, nbk, j.act, j.nt, gp, r0, r1);
         q2_rows_any(j.blob + jf.up_off, jf.gu_row, nbk, j.act, j.nt, up, r0, r1);
-        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu};
+        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu, jf.swiglu_after};
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);

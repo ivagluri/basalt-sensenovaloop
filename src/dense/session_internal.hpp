@@ -100,10 +100,13 @@ protected:
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    // experts off the card: a chunk of up to handoff_rows() rows uses the windows' hand-off, so it reads between rounds
+    int prefill_beside_rows() const override { return m_.tier && m_.tier->off_card() ? TierExperts::handoff_rows() + 1 : 1; }
     // session_prompt.cpp
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
     bool reads_patches() const override { return m_.encoder != nullptr; }
+    void video_options(vision::VideoOptions& o) const override;
     Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 

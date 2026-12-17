@@ -16,12 +16,13 @@ void check(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// One block of kPlanThreads, a thread an expert: the (row, slot) pairs counted by expert (the experts on the card); every
+// One block of NT threads (kPlanThreads, or kPlanThreadsWide for more experts), a thread an expert: the (row, slot) pairs counted by expert (the experts on the card); every
 // warp scans its experts' counts at once and adds the warps' before it, giving each used expert its group and first entry;
 // each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
 // blob table (constant) is staged in shared memory before pdl_wait, the pairs' choices after it.
-constexpr int kPlanThreads = 256;
-__global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
+constexpr int kPlanThreads = 256, kPlanThreadsWide = 512;
+template<int NT>
+__global__ void __launch_bounds__(NT) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
                                                                  const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                                                                  int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
                                                                  int32_t* __restrict__ dst, int32_t* __restrict__ tok, int k,
@@ -32,16 +33,16 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     unsigned long long* gblob = smb + n_expert;                    // [n_expert]: group g's blob
     int32_t* count = reinterpret_cast<int32_t*>(smb + 2 * n_expert);   // [n_expert]
     int32_t* first = count + n_expert;                             // [n_expert]: the expert's first entry
-    int32_t* wcnt = first + n_expert;                              // [kPlanThreads / 32][n_expert]: plan_entries' counts
-    int32_t* sid = wcnt + kPlanThreads / 32 * n_expert;            // [n]: the pairs' experts
-    __shared__ int wsum[kPlanThreads / 32][2];                     // each warp's entries and groups
+    int32_t* wcnt = first + n_expert;                              // [NT / 32][n_expert]: plan_entries' counts
+    int32_t* sid = wcnt + NT / 32 * n_expert;                      // [n]: the pairs' experts
+    __shared__ int wsum[NT / 32][2];                               // each warp's entries and groups
     __shared__ int groups;
     const int e = threadIdx.x, w = e >> 5, lane = e & 31;
     if (e < n_expert) {
         blob[e] = blobs[e];
         count[e] = 0;
     }
-    for (int j = e; j < kPlanThreads / 32 * n_expert; j += kPlanThreads) wcnt[j] = 0;
+    for (int j = e; j < NT / 32 * n_expert; j += NT) wcnt[j] = 0;
     pdl_wait();
     pdl_launch_dependents();
     __syncthreads();
@@ -77,7 +78,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
         ptr[g + used - 1] = blob[e];
         start[g + used - 1] = at + s - c;
     }
-    if (e == kPlanThreads - 1) {   // the totals
+    if (e == NT - 1) {   // the totals
         start[g + used] = at + s;
         start[g + used + 1] = at + s;
         *n_groups = g + used;
@@ -91,7 +92,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     }
     if (tally && c)   // a reduction (its result unused), so no thread waits on the load a plain add would make
         atomicAdd(&tally[e], (uint32_t) c);
-    plan_entries<kPlanThreads>(sid, n, k, n_expert, blob, first, wcnt, dst, tok);
+    plan_entries<NT>(sid, n, k, n_expert, blob, first, wcnt, dst, tok);
 }
 
 // ---- moe_sort: a stable counting sort of a prompt chunk's (row, slot) pairs by expert
@@ -179,10 +180,24 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     const int n = rows * k;
     if (n <= 0) return;
     if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
-    if (n_expert > kPlanThreads) throw std::runtime_error("moe_plan: more experts than a block's threads");
-    launch_pdl(moe_plan_kernel, dim3(1), dim3(kPlanThreads),
-               (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + kPlanThreads / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t),
-               (cudaStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    if (n_expert > kPlanThreadsWide) throw std::runtime_error("moe_plan: more experts than a block's threads");
+    const auto smem = [&](int nt) {
+        return (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + nt / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t);
+    };
+    if (n_expert <= kPlanThreads) {
+        launch_pdl(moe_plan_kernel<kPlanThreads>, dim3(1), dim3(kPlanThreads), smem(kPlanThreads), (cudaStream_t) stream, ids, n,
+                   n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    } else {   // a block of 512: its shared memory past the default 48 KB at the most pairs (set once per device)
+        static thread_local int set_dev = -1;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (set_dev != dev) {
+            cudaFuncSetAttribute(moe_plan_kernel<kPlanThreadsWide>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+            set_dev = dev;
+        }
+        launch_pdl(moe_plan_kernel<kPlanThreadsWide>, dim3(1), dim3(kPlanThreadsWide), smem(kPlanThreadsWide), (cudaStream_t) stream,
+                   ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    }
     check("moe_plan");
 }
 

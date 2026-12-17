@@ -244,8 +244,9 @@ class PlanTest(unittest.TestCase):
     def test_refusals(self):
         for edit, what in ((lambda c: c.update(rope_scaling={"type": "yarn", "factor": 4.0}), "rope_scaling"),
                            (lambda c: c.update(tie_word_embeddings=True), "tie_word_embeddings"),
-                           (lambda c: c.update(num_nextn_predict_layers=1), "nextn"),
-                           (lambda c: c.update(expert_swiglu_limit_list=[7.0] * LAYERS), "swiglu"),
+                           (lambda c: c.update(num_nextn_predict_layers=2), "nextn"),
+                           (lambda c: c.update(expert_swiglu_limit_list=[7.0] * (LAYERS + 1)), "swiglu"),
+                           (lambda c: c.update(mrope_section=[4, 4, 4]), "mrope_section"),
                            (lambda c: c.update(gated_attention_proj_granularity_type="element_wise"), "granularity"),
                            (lambda c: c.update(n_group=3), "groups"),
                            (lambda c: c.update(no_kda_lora=False), "no_kda_lora")):
@@ -257,6 +258,176 @@ class PlanTest(unittest.TestCase):
             self.plan(drop=("model.layers.1.mlp.gate.expert_bias",))
         with self.assertRaisesRegex(S.ConvertError, "kv_b_proj"):
             self.plan(drop=("model.layers.3.attention.kv_b_proj.weight",))
+
+
+# ------------------------------------------------------------------ Ling-3.2-air's form: the VL config, FP8, vision
+E4M3 = S.fp8_e4m3_table()
+VH, VFF = 32, 64                      # the vision tower: one block
+
+
+def f8(rows, cols, seed):
+    """A block-FP8 matrix: (E4M3 codes tensor, F32 [ceil(rows/128)][ceil(cols/128)] weight_scale_inv tensor, values)."""
+    n = rows * cols
+    codes = ((np.arange(n) * 37 + int(seed * 100)) % 0x7E).astype(np.uint8)
+    codes[::3] |= 0x80
+    sr, sc_ = -(-rows // 128), -(-cols // 128)
+    sc = (0.002 * (1 + np.arange(sr * sc_) + seed)).astype("<f4").reshape(sr, sc_)
+    x = E4M3[codes.reshape(rows, cols)] * np.repeat(np.repeat(sc, 128, 0), 128, 1)[:rows, :cols]
+    return ("F8_E4M3", [rows, cols], codes.tobytes()), ("F32", [sr, sc_], sc.tobytes()), x.astype(np.float32)
+
+
+AIR_TEXT = {k: v for k, v in CONFIG.items() if k not in (
+    "architectures", "use_qkv_bias", "use_bias", "hidden_act", "rope_interleave", "topk_method",
+    "num_kv_heads_for_linear_attn", "use_nGPT", "value_norm", "up_proj_norm", "scale_router_input",
+    "num_shared_experts", "qk_head_dim", "tie_word_embeddings")}
+AIR_TEXT.update(q_lora_rank=None, num_nextn_predict_layers=1, mrope_section=[4, 6, 6],
+                expert_swiglu_limit_list=[0, 0, 0, 4], share_expert_swiglu_limit_list=[0, 0, 5, 7])
+AIR_VISION = {"model_type": "qwen3_moe_vit", "depth": 1, "hidden_size": VH, "hidden_act": "gelu_pytorch_tanh",
+              "intermediate_size": VFF, "num_heads": 2, "in_channels": 3, "patch_size": 16, "spatial_merge_size": 2,
+              "temporal_patch_size": 2, "out_hidden_size": 4 * VH, "num_position_embeddings": 4,
+              "disable_merger_proj": True, "deepstack_visual_indexes": []}
+F8_KEYS = ("q_proj", "k_proj", "v_proj", "f_proj", "g_proj", "o_proj", "kv_a_proj_with_mqa", "kv_b_proj", "dense",
+           "gate_proj", "up_proj", "down_proj")
+
+
+def air_fixture(d: Path):
+    """The Tiny fixture in Air's form: FP8 projections and experts (BF16 b_proj, MLA g_proj, router, convs, norms), no
+    query rank, an MTP layer 4 the converter must leave out, a one-block vision tower and linear_proj. Returns the
+    tensors and the float values of the FP8 ones."""
+    t = fixture(d)
+    vals = {}
+    for k in list(t):
+        m = k.rsplit(".", 2)
+        if k.endswith(".weight") and m[-2] in F8_KEYS and not (".mla." in k or "g_proj" in k and (int(k.split(".")[2]) + 1) % 4 == 0):
+            rows, cols = t[k][1]
+            codes, sc, x = f8(rows, cols, seed=len(vals) * 0.01)
+            t[k], t[k[:-len(".weight")] + ".weight_scale_inv"], vals[k] = codes, sc, x
+    a = "model.layers.3.attention."
+    for k in ("q_a_proj.weight", "q_a_layernorm.weight", "q_b_proj.weight"):
+        del t[a + k]
+    codes, sc, vals[a + "q_proj.weight"] = f8(NHEAD * (NOPE + ROPE), H, seed=0.5)
+    t[a + "q_proj.weight"], t[a + "q_proj.weight_scale_inv"] = codes, sc
+    m = "model.layers.4."   # the MTP layer: left out
+    t.update({m + "eh_proj.weight": bf(H, 2 * H), m + "enorm.weight": bf(H), m + "mlp.gate.weight": bf(E, H)})
+    t[m + "attention.q_proj.weight"], t[m + "attention.q_proj.weight_scale_inv"], _ = f8(NHEAD * (NOPE + ROPE), H, 0.6)
+    V = "model.visual."
+    t.update({V + "blocks.0.attn.qkv.weight": bf(3 * VH, VH), V + "blocks.0.attn.qkv.bias": bf(3 * VH),
+              V + "blocks.0.attn.proj.weight": bf(VH, VH), V + "blocks.0.attn.proj.bias": bf(VH),
+              V + "blocks.0.mlp.linear_fc1.weight": bf(VFF, VH), V + "blocks.0.mlp.linear_fc1.bias": bf(VFF),
+              V + "blocks.0.mlp.linear_fc2.weight": bf(VH, VFF), V + "blocks.0.mlp.linear_fc2.bias": bf(VH),
+              V + "blocks.0.norm1.weight": bf(VH), V + "blocks.0.norm1.bias": bf(VH), V + "blocks.0.norm2.weight": bf(VH),
+              V + "blocks.0.norm2.bias": bf(VH), V + "merger.norm.weight": bf(VH), V + "merger.norm.bias": bf(VH),
+              V + "patch_embed.proj.weight": bf(VH, 3, 2, 16, 16), V + "patch_embed.proj.bias": bf(VH),
+              V + "pos_embed.weight": bf(4, VH), "linear_proj.0.weight": bf(H, 4 * VH, seed=0.3),
+              "linear_proj.0.bias": bf(H), "linear_proj.2.weight": bf(H, H), "linear_proj.2.bias": bf(H)})
+    write_safetensors(d / "model.safetensors", t)
+    (d / "config.json").write_text(json.dumps({"model_type": "bailing_moe_v3_vl", "tie_word_embeddings": False,
+                                               "text_config": AIR_TEXT, "vision_config": AIR_VISION}))
+    (d / "preprocessor_config.json").write_text(json.dumps({
+        "min_pixels": 4096, "max_pixels": 4194304, "image_mean": [0.48145466, 0.4578275, 0.40821073],
+        "image_std": [0.26862954, 0.26130258, 0.27577711]}))
+    return t, vals
+
+
+class AirPlanTest(unittest.TestCase):
+    def test_plan_and_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, vals = air_fixture(Path(tmp))
+            plan = P.Ling3Plan(C.Checkpoint(Path(tmp)))
+            kv = plan.make_kv("Air test")
+            t = plan.tensors
+            self.assertEqual(t["blk.3.attn_q.weight"].src, "model.layers.3.mla.q_proj.weight")
+            self.assertEqual((t["blk.3.attn_q.weight"].type_name, t["blk.3.attn_q.weight"].ne), ("Q8_0", [H, NHEAD * (NOPE + ROPE)]))
+            self.assertIsNotNone(t["blk.3.attn_q.weight"].fp8b)
+            self.assertNotIn("blk.3.attn_q_a.weight", t)
+            self.assertFalse([n for n in t if n.startswith("blk.4.")])
+            self.assertEqual(t["blk.3.attn_gate.weight"].type_name, "BF16")
+            self.assertTrue(plan.fp8)
+            A = "ling3."
+            self.assertEqual(kv[A + "attention.q_lora_rank"], 0)
+            self.assertEqual(kv[A + "swiglu_clamp_exp"], [0.0, 0.0, 0.0, 4.0])
+            self.assertEqual(kv[A + "swiglu_clamp_shexp"], [0.0, 0.0, 5.0, 7.0])
+            self.assertEqual(kv[A + "rope.dimension_sections"], [4, 6, 6, 0])
+            self.assertEqual(kv[A + "block_count"], LAYERS)
+            src = "model.layers.3.attention.kv_b_proj.weight"   # renamed mla. by adopt()
+            x = vals[src].reshape(NHEAD, NOPE + VD, KVR)
+            kb = plan._kv_b_part("blk.3.attn_k_b.weight")
+            for h in range(NHEAD):
+                np.testing.assert_array_equal(kb[h * KVR:(h + 1) * KVR], x[h, :NOPE].T)
+
+    def test_tiny_has_no_air_keys(self):
+        _, kv = PlanTest.plan(PlanTest())
+        self.assertFalse([k for k in kv if "swiglu" in k or "dimension_sections" in k])
+
+
+class AirPackTest(unittest.TestCase):
+    """Air's form converted end to end: Q8_0 from FP8, FP8 experts rounded as BF16 ones are, the vision sections."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = Path(cls.tmp.name)
+        (t / "ck").mkdir()
+        cls.src, cls.vals = air_fixture(t / "ck")
+        cls.out = t / "air.basalt"
+        r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out", str(cls.out),
+                            "--name", "Air test", "--workers", "2"], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(r.stdout + r.stderr)
+        cls.mf = ModelFile(str(cls.out))
+        cls.meta = json.loads(cls.mf.read("meta"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def tensor(self, name):
+        T = self.meta["tensors"][name]
+        off, _ = self.mf.section("gguf")
+        with open(self.out, "rb") as f:
+            f.seek(off + T["offset"])
+            return T, np.frombuffer(f.read(T["bytes"]), dtype=np.uint8)
+
+    def test_q8_from_fp8(self):
+        for name, src in (("blk.1.attn_q.weight", "model.layers.1.attention.q_proj.weight"),
+                          ("blk.3.attn_q.weight", "model.layers.3.attention.q_proj.weight"),
+                          ("blk.2.ffn_down_shexp.weight", "model.layers.2.mlp.shared_experts.down_proj.weight")):
+            T, raw = self.tensor(name)
+            self.assertEqual(T["type"], "Q8_0")
+            x = self.vals[src]
+            np.testing.assert_array_equal(S.q8_0_values(raw).reshape(x.shape), S.q8_0_values(np.frombuffer(S.q8_0(x.reshape(-1)), np.uint8)).reshape(x.shape))
+
+    def test_expert_blob(self):
+        """Layer 2's expert 3: the FP8 values rounded by the BF16 experts' rule."""
+        import checkpoint_qwen35 as Q
+        parts, tail = [], []
+        for k in ("gate_proj", "up_proj", "down_proj"):
+            x = self.vals[f"model.layers.2.mlp.experts.3.{k}.weight"]
+            gs = Q.fp4q_global(float(np.abs(x).max()))
+            parts.append(C.nvfp4_rows(*Q.fp4q_rows(x, gs)).tobytes())
+            tail.append(gs)
+        want = b"".join(parts) + np.array(tail + [0.0], dtype="<f4").tobytes()
+        blob = self.meta["experts"]["blob_bytes"]
+        off, _ = self.mf.section("experts")
+        with open(self.out, "rb") as f:
+            f.seek(off + (1 * E + 3) * blob)
+            got = f.read(blob)
+        self.assertEqual(got[:len(want)], want)
+        self.assertIn("FP8", self.meta["experts"]["source"])
+
+    def test_vision(self):
+        from gguf_reader import GGUFFile
+        names = self.mf.names()
+        self.assertIn("vision/mmproj", names)
+        p = Path(self.tmp.name) / "mm.gguf"
+        p.write_bytes(self.mf.read("vision/mmproj"))
+        mm = GGUFFile(p)
+        self.assertEqual(mm.metadata["clip.vision.projection_dim"], H)
+        self.assertEqual(mm.metadata["clip.vision.image_max_pixels"], 4194304)
+        shapes = {t.name: t.shape for t in mm.tensors}
+        self.assertEqual(shapes["mm.0.weight"], [4 * VH, H])
+        self.assertEqual(shapes["mm.2.weight"], [H, H])
+        self.assertIn("v.post_ln.weight", shapes)
 
 
 class PackTest(unittest.TestCase):

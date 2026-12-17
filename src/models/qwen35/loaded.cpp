@@ -1,5 +1,6 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -678,20 +679,19 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
     } else if (L.kind == dense::Mixer::Mla) {   // the query's and the latent's down projections in one product
         dense::Layer::Mla& a = L.mla;
         const int qr = g.mla_q_rank, R = g.mla_kv_rank, nh = g.n_head;
-        if (qr <= 0) {
-            err = "qwen35: an MLA layer without a low-rank query is not read yet";
-            return false;
-        }
-        if (!linear_rows(gg, {p + "attn_q_a", p + "attn_kv_a_mqa"}, {qr, g.mla_row()}, H, a.qkv_a, err) ||
-            !linear(gg, p + "attn_q_b", (int64_t) nh * (g.mla_nope + g.mla_rope), qr, a.q_b, err) ||
+        const int64_t qd = (int64_t) nh * (g.mla_nope + g.mla_rope);
+        // with no query rank (Ling 3.2) the latent's down projection alone in qkv_a, the query's full projection in q_b
+        if (!(qr > 0 ? linear_rows(gg, {p + "attn_q_a", p + "attn_kv_a_mqa"}, {qr, g.mla_row()}, H, a.qkv_a, err) &&
+                           linear(gg, p + "attn_q_b", qd, qr, a.q_b, err)
+                     : linear(gg, p + "attn_kv_a_mqa", g.mla_row(), H, a.qkv_a, err) && linear(gg, p + "attn_q", qd, H, a.q_b, err)) ||
             !linear(gg, p + "attn_k_b", (int64_t) nh * R, g.mla_nope, a.k_b, err) ||
             !linear(gg, p + "attn_v_b", (int64_t) nh * g.mla_v, R, a.v_b, err) ||
             !linear(gg, p + "attn_output", H, (int64_t) nh * g.mla_v, L.o, err))
             return false;
-        a.q_a_norm = floats(gg, p + "attn_q_a_norm.weight", qr, err);
+        if (qr > 0 && !(a.q_a_norm = floats(gg, p + "attn_q_a_norm.weight", qr, err))) return false;
         a.kv_a_norm = floats(gg, p + "attn_kv_a_norm.weight", R, err);
         a.gate = bf16(gg, p + "attn_gate.weight", (int64_t) nh * H, err);
-        if (!a.q_a_norm || !a.kv_a_norm || !a.gate) return false;
+        if (!a.kv_a_norm || !a.gate) return false;
     } else if (L.kind == dense::Mixer::Gdn) {
         if (!linear(gg, p + "attn_qkv", C, H, L.qkv, err) || !linear(gg, p + "attn_gate", VD, H, L.z, err) ||
             !linear(gg, p + "ssm_out", H, VD, L.out, err))
@@ -743,6 +743,8 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
     if (g.moe_sigmoid && !(L.router_bias = floats(gg, p + "exp_probs_b.bias", E, err))) return false;
     if (tiered_) L.tier_layer = il - g.moe_first;
     else L.experts = experts_dev_ + (uint64_t) (il - g.moe_first) * layer_bytes_;
+    if (!g.exp_limit.empty()) L.exp_limit = g.exp_limit[(size_t) il];
+    if (!g.shexp_limit.empty()) L.shexp_limit = g.shexp_limit[(size_t) il];
     return L.router != nullptr;
 }
 
@@ -789,6 +791,10 @@ bool Loaded::open_tier(const model::LoadRequest& req, const dense::Geometry& g, 
         lay.gu_type = lay.d_type = 40;   // NVFP4 blobs with their FP32 scale tail (kernels/moe_ffn.hpp)
         lay.offset = (uint64_t) tl * layer_bytes_;
         lay.blob_bytes = blob;
+        if (!g.exp_limit.empty() && g.exp_limit[(size_t) (tl + g.moe_first)] > 0.0f) {   // capped after the activation
+            lay.clamp = g.exp_limit[(size_t) (tl + g.moe_first)];
+            lay.clamp_after = true;
+        }
         s.layers.push_back(lay);
     }
     tier_fd_ = platform::open_fd_utf8(path);
@@ -833,6 +839,10 @@ bool Loaded::open_tier(const model::LoadRequest& req, const dense::Geometry& g, 
     if (!req.gpus.cards.empty()) dev = req.gpus.cards[0].device;
     else (void) cudaGetDevice(&dev);
     tier_spec_ = dense::TierExperts::Spec{n_tl, E, g.moe_used, g.n_embd, g.moe_ff, (size_t) blob, dev};
+    if (!g.exp_limit.empty()) tier_spec_.limit.assign(g.exp_limit.begin() + g.moe_first, g.exp_limit.end());
+    // the second card: a hand-off's pairs (kTierRows rows a ring), its share of a staged chunk's experts (its buffers)
+    if (peer) core::PeerExperts::set_capacity((int64_t) kernels::kTierRows * g.moe_used);
+    if (peer) s.peer_prefill_reserve_bytes = dense::TierExperts::peer_prompt_bytes(tier_spec_);
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     // the prompt's staging is allocated once the tier has attached (TierExperts::make): its growth beside the homes
@@ -958,26 +968,6 @@ const uint16_t* Loaded::bf16_concat(const GgufFile& gg, const std::string& a, in
     return (const uint16_t*) d;
 }
 
-const uint16_t* Loaded::bf16(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err) {
-    const TensorInfo* t = need(gg, name, kTypeBf16, elems, err);
-    return t ? (const uint16_t*) upload(gg, *t, err) : nullptr;
-}
-
-const TensorInfo* Loaded::need(const GgufFile& gg, const std::string& name, int type, int64_t elems, std::string& err) {
-    (void) gg;
-    auto it = tensors_.find(name);
-    if (it == tensors_.end()) {
-        err = "qwen35: the pack has no " + name;
-        return nullptr;
-    }
-    const TensorInfo* t = &it->second;
-    if ((int) t->type != type || (int64_t) t->elements() != elems) {
-        err = "qwen35: " + name + " is not the expected type and size";
-        return nullptr;
-    }
-    return t;
-}
-
 // One allocation on the current device for the tensors the load places there (on_card's), carved by take().
 bool Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
     uint64_t bytes = 0;
@@ -997,22 +987,6 @@ bool Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo, 
     return true;
 }
 
-// `bytes` of the current device's block (256-byte aligned)
-void* Loaded::take(uint64_t bytes, const std::string& name, std::string& err) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const auto it = blocks_.find(dev);
-    const uint64_t need = (bytes + 255) & ~(uint64_t) 255;
-    if (it == blocks_.end() || it->second.used + need > it->second.size) {
-        err = "qwen35: " + name + " does not fit the weights' block on CUDA" + std::to_string(dev);
-        return nullptr;
-    }
-    void* d = it->second.base + it->second.used;
-    it->second.used += need;
-    ++n_tensors_;
-    return d;
-}
-
 void* Loaded::upload(const GgufFile& gg, const TensorInfo& t, std::string& err) {
     const uint64_t past = past_bytes(t);
     void* d = take(tensor_payload_bytes(t) + past, t.name, err);
@@ -1021,116 +995,6 @@ void* Loaded::upload(const GgufFile& gg, const TensorInfo& t, std::string& err) 
     queue(gg, t, d);
     dev_bytes_ += tensor_payload_bytes(t);
     return d;
-}
-
-// `t`'s bytes to device memory `dst` on the current device, read in the start's one pass
-void Loaded::queue(const GgufFile& gg, const TensorInfo& t, void* dst) {
-    core::LoadItem it;
-    it.file = queue_to_ == &plan_ ? plan_file_ : stage_file_;
-    it.off = gg.data_start() + t.offset;
-    it.bytes = tensor_payload_bytes(t);
-    it.dev = dst;
-    cudaGetDevice(&it.device);
-    queue_to_->add(it);
-}
-
-const float* Loaded::floats(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err) {
-    const TensorInfo* t = need(gg, name, kTypeF32, elems, err);
-    return t ? (const float*) upload(gg, *t, err) : nullptr;
-}
-
-// two BF16 tensors in one buffer, the first then the second
-const uint16_t* Loaded::bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err) {
-    const TensorInfo* ta = need(gg, a, kTypeBf16, elems, err);
-    const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, elems, err) : nullptr;
-    if (!tb) return nullptr;
-    void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
-    if (!d) return nullptr;
-    uint64_t at = 0;
-    for (const TensorInfo* t : {ta, tb}) {
-        queue(gg, *t, (char*) d + at);
-        at += tensor_payload_bytes(*t);
-    }
-    dev_bytes_ += at;
-    return (const uint16_t*) d;
-}
-
-// `<base>.weight` (Q8_0, NVFP4_PLANES or F8_E4M3, rows x cols) and, for the last two, its tensor scale `<base>.scale`
-// (F32 [1]; the F8 head's may be F32 [rows], a scale per row)
-bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err) {
-    auto it = tensors_.find(base + ".weight");
-    if (it == tensors_.end()) {
-        err = "qwen35: the pack has no " + base + ".weight";
-        return false;
-    }
-    const int type = (int) it->second.type;
-    if (err = linear_type_error(base, it->second.type, rows, cols); !err.empty()) return false;
-    const TensorInfo* t = need(gg, base + ".weight", type, rows * cols, err);
-    if (!t || (int64_t) t->shape[0] != cols) {
-        if (err.empty()) err = "qwen35: " + base + ".weight has the wrong shape";
-        return false;
-    }
-    l.type = type;
-    l.rows = rows;
-    l.cols = cols;
-    l.w = upload(gg, *t, err);
-    if (!l.w) return false;
-    if (type == kTypeNvfp4Planes || type == kTypeF8) {
-        auto sc = tensors_.find(base + ".scale");
-        if (type == kTypeF8 && base == "output" && sc != tensors_.end() && (int64_t) sc->second.elements() == rows && rows > 1) {
-            l.row_scales = floats(gg, base + ".scale", rows, err);
-            return l.row_scales != nullptr;
-        }
-        l.scale = floats(gg, base + ".scale", 1, err);
-        if (!l.scale) return false;
-    }
-    return true;
-}
-
-// one Linear over several Q8_0 matrices' rows, each read in the start's pass to its place after the one before (Q8_0 rows
-// are whole blocks, so the stacked rows are the matrix a product of all their outputs reads)
-bool Loaded::linear_rows(const GgufFile& gg, const std::vector<std::string>& bases, const std::vector<int64_t>& rows, int64_t cols,
-                         dense::Linear& l, std::string& err) {
-    std::vector<const TensorInfo*> ts;
-    uint64_t bytes = 0;
-    int64_t all = 0;
-    for (size_t i = 0; i < bases.size(); ++i) {
-        const TensorInfo* t = need(gg, bases[i] + ".weight", kTypeQ8_0, rows[i] * cols, err);
-        if (!t || (int64_t) t->shape[0] != cols) {
-            if (err.empty()) err = "qwen35: " + bases[i] + ".weight has the wrong shape";
-            return false;
-        }
-        ts.push_back(t);
-        bytes += tensor_payload_bytes(*t);
-        all += rows[i];
-    }
-    void* d = take(bytes, bases.front(), err);
-    if (!d) return false;
-    uint64_t at = 0;
-    for (const TensorInfo* t : ts) {
-        queue(gg, *t, (char*) d + at);
-        at += tensor_payload_bytes(*t);
-    }
-    dev_bytes_ += at;
-    l.type = kTypeQ8_0;
-    l.rows = all;
-    l.cols = cols;
-    l.w = d;
-    return true;
-}
-
-const float* Loaded::floats_rows(const GgufFile& gg, const std::vector<std::string>& names, int64_t elems, std::string& err) {
-    std::vector<const TensorInfo*> ts;
-    for (const std::string& n : names) {
-        const TensorInfo* t = need(gg, n, kTypeF32, elems, err);
-        if (!t) return nullptr;
-        ts.push_back(t);
-    }
-    void* d = take((uint64_t) names.size() * elems * 4, names.front(), err);
-    if (!d) return nullptr;
-    for (size_t i = 0; i < ts.size(); ++i) queue(gg, *ts[i], (char*) d + i * elems * 4);
-    dev_bytes_ += (uint64_t) names.size() * elems * 4;
-    return (const float*) d;
 }
 
 }  // namespace basalt::models::qwen35

@@ -81,6 +81,9 @@ class ServicePrompt:
         text around them as the reference processor's are."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
+        if self.dialect.image_suffix:   # the processor's text after each image (not one inside message text)
+            marker = self.dialect.image_marker
+            prompt, plain, cuts = self._splice(prompt, plain, cuts, marker, marker + self.dialect.image_suffix)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
@@ -90,20 +93,27 @@ class ServicePrompt:
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
         each move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
-        marker = self.dialect.video_marker
+        return self._splice(prompt, plain, cuts, self.dialect.video_marker, videos)
+
+    @staticmethod
+    def _splice(prompt: str, plain: list, cuts: list, marker: str, texts) -> tuple[str, list, list]:
+        """Each `marker` outside the plain spans replaced by its text in `texts` (a list: one per marker, in order; a
+        string: the same for every one); the plain spans and cuts after each move with it."""
         found, at = [], 0
         while (j := prompt.find(marker, at)) >= 0:
             if not any(a < j + len(marker) and j < b for a, b in plain):
                 found.append(j)
             at = j + 1
-        if len(found) != len(videos):
+        if isinstance(texts, str):
+            texts = [texts] * len(found)
+        if len(found) != len(texts):
             _refuse_images("the prompt and its videos do not match")
         out, at = [], 0
-        for j, text in zip(found, videos):
+        for j, text in zip(found, texts):
             out += [prompt[at:j], text]
             at = j + len(marker)
         out.append(prompt[at:])
-        growth = [(j, len(text) - len(marker)) for j, text in zip(found, videos)]
+        growth = [(j, len(text) - len(marker)) for j, text in zip(found, texts)]
 
         def moved(a):
             return a + sum(d for j, d in growth if j < a)

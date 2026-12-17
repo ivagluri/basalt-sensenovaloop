@@ -36,6 +36,14 @@ static inline void win_kda(Model& m, SessionState& st, const Layer& L, int gi, i
     prod_add(m, L.out, wact(m, b.y, L.out.type, VD, T, s), b.x, T, s);
 }
 
+// An MLA window's down projections from the normed rows (xn, xq): the query's latent and the key's in one product, or with no
+// query rank the latent's and the whole query's (q_b, into qb) side by side
+static inline void mla_down(Model& m, const Layer& L, const float* xn, const void* xq, int T, cudaStream_t s) {
+    MlaScratch& a = m.ws.mla;
+    if (m.g.mla_q_rank > 0) prod(m, L.mla.qkv_a, xq, a.down, T, s);
+    else prod_group(m, xn, xq, L.mla.qkv_a.type, {{&L.mla.qkv_a, a.down}, {&L.mla.q_b, a.qb}}, T, s);
+}
+
 // An MLA layer's window (Mixer::Mla): the query's and the latent's down projections in one product, the head gates' logits
 // from the normed rows, the rows' cells (the latent normed, the key's rope dims turned) at the window's cells, q_b, the
 // absorbed query heads, the attention over each row's cells up to its own, the heads' values gated, the output product.
@@ -47,12 +55,12 @@ static inline void win_mla(Model& m, const Layer& L, uint16_t* cells, int64_t cs
     const int H = g.n_embd, qr = g.mla_q_rank, nh = g.n_head;
     const float scale = 1.0f / std::sqrt((float) (g.mla_nope + g.mla_rope));
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.mla.qkv_a.type, H, T, g.eps, s);
-    prod(m, L.mla.qkv_a, xq, a.down, T, s);
+    mla_down(m, L, b.xn, xq, T, s);
     kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, T, nh, H, s);
     kernels::mla::prep(a.down, qr + g.mla_row(), T, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.pos0, g.mla_theta, a.qa,
-                       cells, s, cs);
-    prod(m, L.mla.q_b, wact(m, a.qa, L.mla.q_b.type, qr, T, s), a.qb, T, s);
-    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s);
+                       cells, s, cs, {}, g.mla_mrope_hw);
+    if (qr > 0) prod(m, L.mla.q_b, wact(m, a.qa, L.mla.q_b.type, qr, T, s), a.qb, T, s);
+    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s, g.mla_mrope_hw);
     kernels::mla::attend(a.qcur, cells, b.pos0, T, nh, (int) m.o.max_context, scale, a.work, a.olat, s, cs);
     kernels::mla::heads_out(a.olat, L.mla.v_b.w, a.gate, T, nh, g.mla_v, a.out, s);
     prod_add(m, L.o, wact(m, a.out, L.o.type, (int64_t) nh * g.mla_v, T, s), b.x, T, s);
@@ -127,12 +135,12 @@ static inline void batch_mla(Model& m, const Layer& L, int ai, int64_t cs, int S
     const kernels::mla::Segs sg{b.btab->ameta.row0, b.btab->ameta.pos0, b.attn_kv + ai,
                                 (int64_t) ((size_t) m.n_attn * sizeof(kernels::AttnSegKv)), S, b.btab->ameta.tree_mask};
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.mla.qkv_a.type, H, rows, g.eps, s);
-    prod(m, L.mla.qkv_a, xq, a.down, rows, s);
+    mla_down(m, L, b.xn, xq, rows, s);
     kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, rows, nh, H, s);
     kernels::mla::prep(a.down, qr + g.mla_row(), rows, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.pos0, g.mla_theta, a.qa,
-                       nullptr, s, cs, sg);
-    prod(m, L.mla.q_b, wact(m, a.qa, L.mla.q_b.type, qr, rows, s), a.qb, rows, s);
-    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, rows, nh, g.mla_nope, a.qcur, s);
+                       nullptr, s, cs, sg, g.mla_mrope_hw);
+    if (qr > 0) prod(m, L.mla.q_b, wact(m, a.qa, L.mla.q_b.type, qr, rows, s), a.qb, rows, s);
+    kernels::mla::query(a.qb, L.mla.k_b.w, b.pos, g.mla_theta, rows, nh, g.mla_nope, a.qcur, s, g.mla_mrope_hw);
     kernels::mla::attend(a.qcur, nullptr, b.pos0, rows, nh, cells, scale, a.work, a.olat, s, cs, sg);
     kernels::mla::heads_out(a.olat, L.mla.v_b.w, a.gate, rows, nh, g.mla_v, a.out, s);
     prod_add(m, L.o, wact(m, a.out, L.o.type, (int64_t) nh * g.mla_v, rows, s), b.x, rows, s);
@@ -188,8 +196,9 @@ static inline void heads_product(Model& m, const Linear& l, const float* x, int6
     m.mmq_chunk->run(p, s);
 }
 
-// An MLA layer's prompt chunk, as its window (its per-head products one launch each); `cells_only`: the chunk's cells alone (a last layer nothing reads). A text
-// chunk's first row position is its first cell (no images: the rope positions are the cells), so b.pos is both.
+// An MLA layer's prompt chunk, as its window (its per-head products one launch each); `cells_only`: the chunk's cells alone
+// (a last layer nothing reads). The rope turns by b.pos, the cells are counted from b.cell0 (an image's rows move the
+// positions away from the cells).
 static inline void chunk_mla(Model& m, const Layer& L, uint16_t* cells, int64_t cs, int T, cudaStream_t s, bool cells_only = false) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
@@ -199,16 +208,20 @@ static inline void chunk_mla(Model& m, const Layer& L, uint16_t* cells, int64_t 
     kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
     chunk_act(m, b.xn, L.mla.qkv_a.type, H, T, s);
     gemm(m, L.mla.qkv_a, a.down, T, s);
-    kernels::mla::prep(a.down, qr + g.mla_row(), T, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.pos, g.mla_theta, a.qa,
-                       cells, s, cs);
+    kernels::mla::prep(a.down, qr + g.mla_row(), T, qr, L.mla.q_a_norm, L.mla.kv_a_norm, g.eps, b.pos, b.cell0, g.mla_theta, a.qa,
+                       cells, s, cs, {}, g.mla_mrope_hw);
     if (cells_only) return;
     kernels::bf16_rows_dot(b.xn, L.mla.gate, a.gate, T, nh, H, s);
-    chunk_act(m, a.qa, L.mla.q_b.type, qr, T, s);
+    if (qr > 0) {
+        chunk_act(m, a.qa, L.mla.q_b.type, qr, T, s);
+    } else if (L.mla.q_b.type != L.mla.qkv_a.type) {   // no query rank: the whole query from the normed rows
+        chunk_act(m, b.xn, L.mla.q_b.type, H, T, s);
+    }
     gemm(m, L.mla.q_b, a.qb, T, s);
     prefill::mmq::head_major(a.ids, a.bounds, nh, T, s);
     heads_product(m, L.mla.k_b, a.qb, g.mla_nope + g.mla_rope, g.mla_nope, kernels::mla::kLatent, a.qcur, kernels::mla::kRow, T, s);
-    kernels::mla::query(a.qb, nullptr, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s);
-    kernels::mla::attend(a.qcur, cells, b.pos, T, nh, (int) m.o.max_context, scale, a.work, a.olat, s, cs);
+    kernels::mla::query(a.qb, nullptr, b.pos, g.mla_theta, T, nh, g.mla_nope, a.qcur, s, g.mla_mrope_hw);
+    kernels::mla::attend(a.qcur, cells, b.cell0, T, nh, (int) m.o.max_context, scale, a.work, a.olat, s, cs);
     heads_product(m, L.mla.v_b, a.olat, kernels::mla::kLatent, kernels::mla::kLatent, g.mla_v, a.out, g.mla_v, T, s);
     kernels::mla::heads_out(a.olat, nullptr, a.gate, T, nh, g.mla_v, a.out, s);
     chunk_residual(m, L.o, a.out, (int64_t) nh * g.mla_v, T, s);

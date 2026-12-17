@@ -29,6 +29,14 @@ struct VideoOptions {
     int gpu = -1;                      ///< the CUDA device NVDEC decodes on; -1: decode on the CPU
     void* cuda_context = nullptr;      ///< the caller's CUDA context on `gpu` (a CUcontext) for FFmpeg to share
     int64_t gpu_spare = -1;            ///< device bytes NVDEC may take (-1: no limit); a larger stream decodes on the CPU
+    /// Ling 3.2's processor (bailingmm_utils_video.py, v1) in place of Qwen3-VL's: the frame count int(total / fps *
+    /// rate) within max_frames (rounded down to pairs) and no minimum, the indices linspace's truncated; each frame by the
+    /// image smart_resize between min_frame_pixels and max(max_tokens * 2048 / frames, 1.05 x min_frame_pixels); frames
+    /// resized as OpenCV's INTER_CUBIC; group k at k / the sampling rate (its processor's frame times, not the pair's);
+    /// `mean` and `std` normalise. The source rate is clamped to [1, 240] as its reader does.
+    bool ling = false;
+    int min_frame_pixels = 43008;
+    float mean[3] = {0.5f, 0.5f, 0.5f}, std[3] = {0.5f, 0.5f, 0.5f};
 };
 
 /// The source indices to sample from a video of `total` frames at `src_fps` (no fps: 24).
@@ -42,10 +50,16 @@ Size fit_video(int frames, int w, int h, const VideoOptions& o);
 /// Each group's time in seconds: the mean of its two frames' `index / fps`, the last index repeated for an odd count.
 std::vector<double> group_times(const std::vector<int64_t>& indices, double src_fps);
 
+/// VideoOptions::ling's group times for `n` frames sampled from `total` at `src_fps`: group k at k / (n / total * fps).
+std::vector<double> ling_group_times(int64_t n, int64_t total, double src_fps);
+
 /// `frames` (n frames of the canvas, RGB) as patch rows, group after group: each group's [gx * gy][1536] rows in merge
 /// order, each row (channel, frame of the pair, row, column) normalised to [-1, 1]. An odd last frame is paired with
 /// itself.
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out);
+/// The same normalised by a processor's mean and std, (v / 255 - mean) / std (VideoOptions::ling).
+void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, const float mean[3],
+                    const float std[3], std::vector<float>& out);
 
 struct Video {
     Size canvas;                       ///< every sampled frame's size after the resize
@@ -54,6 +68,7 @@ struct Video {
     double fps = 0;                    ///< the source's frame rate
     std::vector<int64_t> indices;      ///< the sampled source frames
     std::vector<uint8_t> frames;       ///< indices.size() frames of the canvas, RGB
+    bool cv_cubic = false;             ///< the frames resized as OpenCV's INTER_CUBIC (VideoOptions::ling)
     std::string decoder;               ///< "nvdec" or "cpu" (with why NVDEC did not, when it was asked)
     double ms_total = 0, ms_copy = 0, ms_convert = 0;   ///< all of read_video; GPU-to-host copies; the busiest converter
     int groups() const { return ((int) indices.size() + 1) / 2; }

@@ -11,6 +11,7 @@ struct SwiGlu {
     float gate_softcap = 0.f;   ///< > 0: the softcapped SwiGLU instead, as the card's grouped experts compute it:
     float up_softcap = 0.f;     ///< h = cg tanh(g / cg) * sigmoid(g) * cu tanh(u / cu), the sigmoid on the raw gate
     bool gelu = false;          ///< the GELU gate (tanh form) instead: h = gelu_tanh(g) * u, as the card's grouped experts
+    bool after = false;         ///< with limit: silu(g) capped above at it instead of g (Ling 3.2's experts), u clamped
 };
 
 // static: every kernel's object keeps its own copy, built for that object's instruction set
@@ -21,8 +22,9 @@ static inline float swiglu(const SwiGlu& s, float g, float u) {
         return (s.gate_softcap * std::tanh(g / s.gate_softcap)) * (1.f / (1.f + std::exp(-g))) * uc;
     }
     if (s.limit > 0.f) {
-        g = std::fmin(g, s.limit);
         u = std::fmax(std::fmin(u, s.limit), -s.limit);
+        if (s.after) return std::fmin(g / (1.f + std::exp(-g)), s.limit) * u;
+        g = std::fmin(g, s.limit);
     }
     return (g / (1.f + std::exp(-g))) * u;
 }

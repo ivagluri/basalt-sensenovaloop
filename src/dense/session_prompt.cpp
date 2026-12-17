@@ -1,6 +1,11 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
 
+#include "basalt/vision/mmproj.hpp"
+#include "basalt/vision/video.hpp"
+
+#include <algorithm>
+
 namespace basalt::dense {
 
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -59,15 +64,32 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     vision::Image img;
     std::string err;
     if (!vision::decode_image(data, bytes, img, err)) return fail(err);
-    const vision::Geometry geo;
+    // Ling 3.2 (centred grids): its processor's pixel bounds and mean / std, from the projector's file; the other
+    // models Qwen-VL's (as before)
+    vision::Geometry geo;
+    const vision::Hparams& hp = m_.mmproj->hp();
+    const bool ling = g_.grid_centred;
+    const int f2 = geo.patch * geo.merge * geo.patch * geo.merge;
+    if (ling && hp.min_pixels > 0) geo.min_tokens = std::max(1, hp.min_pixels / f2);
+    if (ling && hp.max_pixels > 0) geo.max_tokens = std::max(1, hp.max_pixels / f2);
     const vision::Size sz = vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
-    vision::normalize_planar(vision::to_canvas(img, sz), planar);
+    if (ling) vision::normalize_planar(vision::to_canvas(img, sz), planar, hp.mean, hp.std);
+    else vision::normalize_planar(vision::to_canvas(img, sz), planar);
     vision::patchify(planar, sz, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge)};
     return {};
+}
+
+void Session::video_options(vision::VideoOptions& o) const {
+    if (!m_.mmproj || !g_.grid_centred) return;   // Qwen-VL's rules
+    // Ling 3.2's processor: its v1 video rules (at most 32 frames) and the encoder's normalisation
+    o.ling = true;
+    o.max_frames = 32;
+    std::copy_n(m_.mmproj->hp().mean, 3, o.mean);
+    std::copy_n(m_.mmproj->hp().std, 3, o.std);
 }
 
 Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
@@ -83,7 +105,8 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
     if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
-    // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
+    // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny);
+    // Geometry::grid_centred (Ling 3.2): h and w about the grid's centre, the text after it at p + 1
     const int64_t p = pos + st_.rope_delta;
     const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
     const bool grid = g_.grid_positions && nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
@@ -95,15 +118,16 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
         for (int t = 0; t < n; ++t) {
             const int j = at + t;
             pos3[(size_t) t * 3] = (int32_t) (grid ? p : p + j);
-            pos3[(size_t) t * 3 + 1] = (int32_t) (grid ? p + j / nx : p + j);
-            pos3[(size_t) t * 3 + 2] = (int32_t) (grid ? p + j % nx : p + j);
+            const int64_t dh = g_.grid_centred ? (ny - 1) / 2 : 0, dw = g_.grid_centred ? (nx - 1) / 2 : 0;
+            pos3[(size_t) t * 3 + 1] = (int32_t) (grid ? p + j / nx - dh : p + j);
+            pos3[(size_t) t * 3 + 2] = (int32_t) (grid ? p + j % nx - dw : p + j);
         }
         std::string err;
         if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         at += n;
     }
-    if (grid) st_.rope_delta += std::max(nx, ny) - n_rows;
+    if (grid) st_.rope_delta += (g_.grid_centred ? 1 : std::max(nx, ny)) - n_rows;
     return {};
 }
 

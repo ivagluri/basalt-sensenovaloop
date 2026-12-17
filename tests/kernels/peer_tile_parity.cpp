@@ -1,10 +1,13 @@
 // tests/kernels/peer_tile_parity.cpp - the peer tier's tile products (moe_ffn.hpp: rows_xh, gate_up_layout, down_layout)
-// on NVFP4 and MXFP8 experts at both widths the launcher is built for (hidden 2048 / width 512, hidden 2304 / width
-// 1152), on random blobs and activations:
+// on NVFP4 and MXFP8 experts at the widths the launcher is built for (hidden 2048 / width 512, hidden 2304 / width
+// 1152; NVFP4 also hidden 2560 / width 768, Ling 3.2-air), on random blobs and activations:
 //   - the same plan and rows on device 0 and, when a second device is visible, on device 1 (the blobs copied there) give
 //     bitwise equal rows;
 //   - at hidden 2048 the rows are bitwise those of the main card's gate_up_tile / down_tile;
-//   - against native_expert_grouped (q8_1 activations) the rows agree within the A8 rounding.
+//   - against native_expert_grouped (q8_1 activations) the rows agree within the A8 rounding;
+//   - at 2560 x 768, the SwiGLU limited after the activation (NativeExpertLayout::swiglu_after): a limit too large to
+//     bite gives the unlimited bits, a small one the same bits on the main card's tiles and the layout launches, and
+//     other rows than the limit before the activation.
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 
@@ -119,6 +122,8 @@ std::vector<float> run(const Call& c, int dev, Path path) {
     if (path == kMain) {
         moe::Experts ex{blobs, c.stride, E, n_embd, n_ff};
         ex.type = c.L.gu_type;
+        ex.swiglu_limit = c.L.swiglu_limit;
+        ex.swiglu_after = c.L.swiglu_after;
         moe::gate_up_tile(ex, tp, dx, kRows, (uint16_t*) xh, (uint16_t*) scratch, nullptr);
         moe::down_tile(ex, tp, (const uint16_t*) scratch, dy, nullptr);
     } else if (path == kLayout) {
@@ -152,13 +157,14 @@ int main() {
     }
     struct Shape { int type, n_embd, n_ff; const char* name; };
     const Shape shapes[] = {{40, 2048, 512, "NVFP4 2048 x 512"}, {46, 2048, 512, "MXFP8 2048 x 512"},
-                            {40, 2304, 1152, "NVFP4 2304 x 1152"}, {46, 2304, 1152, "MXFP8 2304 x 1152"}};
+                            {40, 2304, 1152, "NVFP4 2304 x 1152"}, {46, 2304, 1152, "MXFP8 2304 x 1152"},
+                            {40, 2560, 768, "NVFP4 2560 x 768"}};
     for (const Shape& sh : shapes) {
         std::printf("%s (%d devices):\n", sh.name, ndev);
         const Call c = make(sh.type, sh.n_embd, sh.n_ff);
         check("tile_layout_ok", moe::tile_layout_ok(c.L));
         const auto y0 = run(c, 0, kLayout);
-        if (sh.n_embd == 2048) {
+        if (sh.n_embd == 2048 || sh.n_embd == 2560) {
             const auto ym = run(c, 0, kMain);
             check("layout launches == the main card's tile calls (bitwise)", !std::memcmp(y0.data(), ym.data(), y0.size() * 4));
         }
@@ -176,6 +182,28 @@ int main() {
         const double rms = std::sqrt(sd / std::max(sq, 1e-30));
         std::printf("    vs native_expert_grouped: rms rel %.3e (max |ref| %.3e)\n", rms, max_ref);
         check("A16 rows within the A8 rounding of the q8_1 rows", rms < 5e-2);
+    }
+    {   // the SwiGLU limited after the activation, at 2560 x 768
+        std::printf("NVFP4 2560 x 768, SwiGLU limited after the activation:\n");
+        Call c = make(40, 2560, 768);
+        const auto plain = run(c, 0, kMain);
+        c.L.swiglu_limit = 1e30f;
+        c.L.swiglu_after = true;
+        const auto loose = run(c, 0, kMain), loose_l = run(c, 0, kLayout);
+        check("a limit that never bites == no limit (bitwise)", !std::memcmp(plain.data(), loose.data(), plain.size() * 4) &&
+                                                                 !std::memcmp(plain.data(), loose_l.data(), plain.size() * 4));
+        double amax = 0;
+        for (float v : plain) amax = std::max(amax, (double) std::fabs(v));
+        // small enough to bite on these rows' gates (|silu(g)| to ~0.05), large enough that the products stay above FP16's
+        // smallest values in the hidden rows (a limit of 1e-4 rounds both forms' products to zero there)
+        c.L.swiglu_limit = 0.02f;
+        const auto after = run(c, 0, kMain), after_l = run(c, 0, kLayout);
+        check("limited: main card's tiles == layout launches (bitwise)", !std::memcmp(after.data(), after_l.data(), after.size() * 4));
+        c.L.swiglu_after = false;
+        const auto before = run(c, 0, kMain);
+        check("limited after != limited before the activation", std::memcmp(after.data(), before.data(), after.size() * 4) != 0);
+        check("limited after != not limited", std::memcmp(after.data(), plain.data(), after.size() * 4) != 0);
+        std::printf("    rows' largest |value|: %.3e unlimited\n", amax);
     }
     std::printf(fails ? "FAIL\n" : "all ok\n");
     return fails ? 1 : 0;

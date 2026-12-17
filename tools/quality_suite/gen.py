@@ -1,6 +1,10 @@
 """Corpus generation: prompts from public datasets, assistant turns written by the BF16 model (vLLM, greedy).
   gen.py --model BF16_CHECKPOINT_DIR --data DATA_DIR --out OUT_DIR [--smoke] [--offload-gb N] [--max-model-len N]
          [--max-seqs N] [--moe-backend NAME]
+  gen.py --model CHECKPOINT_DIR --data DATA_DIR --out OUT_DIR --basalt "BASALT_CMD ..." [--basalt-slots N] [--smoke]
+         a checkpoint vLLM cannot run here (Ling-3.2-air, FP8): the turns written greedily by a Basalt pack through its
+         engine (`basalt --serve`, GEN lines, one conversation at a time); the reference then comes from teacher-forcing
+         the checkpoint over the corpus (docs/precision/quality-suite.md)
 DATA_DIR holds the six public datasets (see docs/precision/quality-suite.md). Output: OUT_DIR/corpus.jsonl (corpus_smoke.jsonl
 with --smoke), one conversation per line: {id, source, ids}. Token ids are exact (prompt ids from the chat template +
 generated ids), never re-tokenized. The chat markup follows the checkpoint's family (common.chat_family): Gemma 4's
@@ -20,6 +24,8 @@ ap.add_argument("--offload-gb", type=int, default=0, help="vLLM cpu_offload_gb")
 ap.add_argument("--max-model-len", type=int, default=34000)
 ap.add_argument("--max-seqs", type=int, default=320, help="vLLM max_num_seqs")
 ap.add_argument("--moe-backend", default=None, help="vLLM moe_backend for a mixture-of-experts model (for example triton)")
+ap.add_argument("--basalt", default=None, help="write the turns with this Basalt engine command (its --serve is added)")
+ap.add_argument("--basalt-slots", type=int, default=1, help="with --basalt: conversations decoded at once (the engine's --max-running)")
 args = ap.parse_args()
 for what, path in (("--model", args.model), ("--data", args.data)):
     if not os.path.isdir(path): ap.error(f"{what} {path}: not a directory")
@@ -140,11 +146,6 @@ if N["long"]:
         q = "\n\n".join(parts) + "\n\nFor each article above, write one sentence stating its main point, then say which article is the most surprising and why."
         convs.append(dict(id=f"long-{target}", source="abisee/cnn_dailymail 3.0.0 (Apache-2.0)", users=[q], max_tokens=600))
 
-from vllm import LLM, SamplingParams
-_kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
-if REMOTE: _kw["trust_remote_code"] = True
-llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=0.92,
-          max_num_batched_tokens=4096, enable_prefix_caching=False, seed=0, disable_log_stats=False, **_kw)
 TURNS = QWEN4 or LING3  # a tool call ends its turn with the end token, and the tool's result is a turn of its own
 END = S["<|im_end|>"] if QWEN4 else S["<|role_end|>"] if LING3 else S["<turn|>"]  # end of the assistant turn
 stops = [END] if TURNS else [S["<turn|>"], S["<|tool_response>"]]
@@ -161,6 +162,86 @@ def turn_next(c, g):
         c["ids"] += next_turn("user", u)
     else:
         c["done"] = True
+if args.basalt:
+    import shlex, subprocess
+    SLOTS = max(1, args.basalt_slots)
+    eng = subprocess.Popen(shlex.split(args.basalt) + ["--serve"] + (["--max-running", str(SLOTS)] if SLOTS > 1 else []),
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    for line in eng.stdout:
+        if line.startswith("READY"): break
+    else:
+        raise SystemExit("the engine stopped before READY")
+
+    def send(line):
+        eng.stdin.write(line + "\n"); eng.stdin.flush()
+
+    def generate_slots(act):
+        """generate() over SLOTS batch slots: each prompt held (PROMPTI), started in a free slot (BGEN), its tokens
+        gathered from the slot's BT lines until its BDONE; greedy, the engine stopping at the model's end tokens."""
+        res, queue, free, running, asked = {}, list(range(len(act))), list(range(SLOTS)), {}, None
+        held = False   # a BWAIT: no admission until a slot's BDONE gives the KV pool room
+        while queue or running or asked:
+            if asked is None and queue and free and not held:
+                asked = (free.pop(0), queue.pop(0))
+                send("PROMPTI " + ",".join(str(t) for t in act[asked[1]]["ids"]))
+            line = eng.stdout.readline()
+            if not line:
+                raise SystemExit("the engine stopped")
+            w = line.split()
+            if not w:
+                continue
+            if w[0] == "PROMPT":
+                if w[1] == "ERR":
+                    raise SystemExit(f"{act[asked[1]]['id']}: {line.strip()}")
+                slot, i = asked
+                asked = None
+                send(f"BGEN {slot} {act[i]['max_tokens']} #{w[1]}")
+                running[slot] = [i, w[1], []]
+            elif w[0] == "BWAIT":   # no room now: the conversation goes back to the front once a slot finishes
+                i, handle, _ = running.pop(int(w[1]))
+                send(f"PFREE {handle}")
+                queue.insert(0, i)
+                free.append(int(w[1]))
+                if not running:
+                    raise SystemExit(f"{act[i]['id']}: the KV pool has no room even alone")
+                held = True
+            elif w[0] == "BT":
+                running[int(w[1])][2].append(int(w[2]))
+            elif w[0] == "BDONE":
+                i, handle, g = running.pop(int(w[1]))
+                send(f"PFREE {handle}")
+                res[i] = (g, "stop" if (g and g[-1] in stops) or len(g) < act[i]["max_tokens"] else "length")
+                free.append(int(w[1]))
+                held = False
+            elif w[0] == "ERR":
+                raise SystemExit(line.strip())
+        return [res[i] for i in range(len(act))]
+
+    def generate(act):
+        """(generated ids, finish) per conversation: greedy GEN lines, the engine stopping at the model's end tokens."""
+        if SLOTS > 1:
+            return generate_slots(act)
+        out = []
+        for c in act:
+            eng.stdin.write(f"GEN {c['max_tokens']} {','.join(str(t) for t in c['ids'])}\n"); eng.stdin.flush()
+            g = []
+            for line in eng.stdout:
+                if line.startswith("T "): g.append(int(line.split()[1]))
+                elif line.startswith("DONE"): break
+                elif line.startswith("ERR"): raise SystemExit(f"{c['id']}: {line.strip()}")
+            out.append((g, "stop" if (g and g[-1] in stops) or len(g) < c["max_tokens"] else "length"))
+        return out
+else:
+    from vllm import LLM, SamplingParams
+    _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
+    if REMOTE: _kw["trust_remote_code"] = True
+    llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=0.92,
+              max_num_batched_tokens=4096, enable_prefix_caching=False, seed=0, disable_log_stats=False, **_kw)
+
+    def generate(act):
+        outs = llm.generate([{"prompt_token_ids": c["ids"]} for c in act],
+                            [SamplingParams(temperature=0, max_tokens=c["max_tokens"], stop_token_ids=stops, skip_special_tokens=False) for c in act])
+        return [(list(o.outputs[0].token_ids), o.outputs[0].finish_reason) for o in outs]
 t0 = time.time()
 for c in convs:
     msgs = [{"role": "user", "content": c["users"][0]}]
@@ -169,10 +250,7 @@ rnd = 0
 while True:
     act = [c for c in convs if not c["done"] and not c["id"].startswith("long")] or [c for c in convs if not c["done"]]
     if not act: break
-    outs = llm.generate([{"prompt_token_ids": c["ids"]} for c in act],
-                        [SamplingParams(temperature=0, max_tokens=c["max_tokens"], stop_token_ids=stops, skip_special_tokens=False) for c in act])
-    for c, o in zip(act, outs):
-        g = list(o.outputs[0].token_ids); fin = o.outputs[0].finish_reason
+    for c, (g, fin) in zip(act, generate(act)):
         if fin == "stop" and (not g or g[-1] not in stops): g.append(END)
         c["ids"] += g; c["ngen"] += len(g)
         if fin != "stop": c["done"] = True; continue

@@ -1,6 +1,7 @@
 // tests/kernels/kda_scan_parity.cpp - kda_scan over a window of tokens against one kda_step a token, bit for bit, and its
 // window forms: started from `src` with the state left alone (state null) or written elsewhere (state != src), and the
-// state after the first token (`first`). Ling's geometry (16 heads of 128) and GLM's (64 of 128), 1 to 32 tokens.
+// state after the first token (`first`). Ling's geometries (Tiny 16 heads of 128, Air 32) and GLM's (64 of 128), 1 to 32
+// tokens.
 // A batch window's segments (kda_front_segs, kda_scan_segs) against each segment's own kda_front_rows and kda_scan, and
 // the conv history's move (kda_hist_shift).
 #include "basalt/kernels/kda.hpp"
@@ -331,10 +332,10 @@ int main() {
         return 77;
     }
     uint64_t seed = 1;
-    for (int heads : {16, 64})
+    for (int heads : {16, 32, 64})   // Ling-3.0-tiny's, Ling-3.2-air's, GLM's
         for (int rows : {1, 2, 3, 8, 17, 32}) run(heads, rows, seed++);
-    for (int heads : {16, 64}) run_segs(heads, seed++);
-    for (int heads : {16, 64}) run_tree(heads, seed++);
+    for (int heads : {16, 32, 64}) run_segs(heads, seed++);
+    for (int heads : {16, 32, 64}) run_tree(heads, seed++);
     if (g_failures) {
         std::printf("KDA SCAN PARITY: %d FAILURES\n", g_failures);
         return 1;

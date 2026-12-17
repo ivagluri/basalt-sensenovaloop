@@ -36,6 +36,10 @@ void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t 
 /// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
                     void* stream);
+/// swiglu_scaled with the limit after the activation: h = min(silu(g sg), limit) clamp(u su, -limit, limit) (Ling 3.2's
+/// shared experts; sg / su null: 1).
+void swiglu_after(const float* g, const float* u, const float* sg, const float* su, float limit, float* h, int64_t rows,
+                  int64_t width, int64_t ld_gu, void* stream);
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);

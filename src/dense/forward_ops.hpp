@@ -2,6 +2,7 @@
 // layer's attention, GDN and FFN steps of a decode window and of a prompt chunk.
 #pragma once
 
+#include "chunk_experts.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -206,8 +207,8 @@ static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t*
 // h [T][rows] = silu(s_g gate x) (s_u up x): one window gemm call with the SwiGLU epilogue, which can also leave h as the
 // next product's bf16 rows (`h16`; h may then be null)
 static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x, const void* xq, float* h, int T,
-                 cudaStream_t s, void* h16 = nullptr) {
-    if (gate.type == kTypeNvfp4Planes && up.type == gate.type) {
+                 cudaStream_t s, void* h16 = nullptr, float limit = 0.0f) {
+    if (gate.type == kTypeNvfp4Planes && up.type == gate.type && !(limit > 0.0f)) {
         wg::Call c = wcall(gate, wg::Epilogue::SwiGLU);
         c.n = 2;
         c.m[0] = wmat(gate, h);
@@ -220,12 +221,14 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     float* out = h ? h : b.h;
     if (on_wg(gate.type) || on_wg(up.type)) {   // products (their scales applied), then SwiGLU
         prod_group(m, x, xq, gate.type, {{&gate, b.g}, {&up, b.u}}, T, s);
-        kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, out, T, gate.rows, gate.rows, s);
+        if (limit > 0.0f) kernels::swiglu_after(b.g, b.u, nullptr, nullptr, limit, out, T, gate.rows, gate.rows, s);
+        else kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, out, T, gate.rows, gate.rows, s);
     } else {
         mmq_run(m, gate, xq, b.g, T, s);
         if (up.type != gate.type) xq = wact(m, x, up.type, up.cols, T, s);
         mmq_run(m, up, xq, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, gate.scale, up.scale, out, T, gate.rows, gate.rows, s);
+        if (limit > 0.0f) kernels::swiglu_after(b.g, b.u, gate.scale, up.scale, limit, out, T, gate.rows, gate.rows, s);
+        else kernels::swiglu_scaled(b.g, b.u, gate.scale, up.scale, out, T, gate.rows, gate.rows, s);
     }
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
@@ -396,7 +399,7 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     const Geometry& g = m.g;
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + (g.moe_shared_gate ? 1 : 0);
-    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
+    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F, 40, L.exp_limit, L.exp_limit > 0.0f};
     const float* sgate = g.moe_shared_gate ? ms.logits + E : nullptr;   // null: the shared expert added ungated
     kernels::RouterArgs ra;   // a sigmoid router's choice (Geometry::moe_sigmoid): the logits are [n][E]
     ra.n_expert = E;
@@ -406,11 +409,14 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     ra.groups = g.moe_groups;
     ra.groups_used = g.moe_groups_used;
     ra.n_embd = H;
-    const int tile = chunk ? moe_tile(g) : kMoeTile;   // a prompt chunk within moe::group's pairs; a decode window as before
-    // experts a tier places: its tables (a window's off the card handed to the host, a prompt's staged on the card first)
+    // experts a tier places: its tables (a window's off the card handed to the host, a prompt's staged on the card first;
+    // a short prompt chunk's handed off as a window's, kTierRows rows a ring, on the chunk's scratch)
     TierExperts* tier = L.tier_layer >= 0 ? m.tier : nullptr;
     const int tl = L.tier_layer;
     const bool off = tier && tier->off_card();
+    const bool hand = chunk && off && tier->prompt_handoff();
+    // a prompt chunk within moe::group's pairs; a decode window as before
+    const int tile = hand ? kernels::kTierRows : chunk ? moe_tile(g) : kMoeTile;
     const unsigned long long* blobs = tier ? tier->tab(tl) : L.expert_blobs;
     if (chunk && off) tier->prompt_layer(tl, s);
     for (int t0 = 0; t0 < T; t0 += tile) {
@@ -421,55 +427,44 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         if (g.moe_sigmoid) kernels::router_select(ms.logits, L.router_bias, n, ra, ms.idx, ms.wgt, s);
         else kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (chunk && !hand) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
-            const int pairs = n * K;
-            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-            fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
+            // a layer with experts on a second card: the host groups the pairs (the second card's apart) and that card
+            // computes its own experts' rows, which land in y before the combine (TierExperts::prompt_split / _join)
+            const bool split = tier && off && tier->prompt_peer(tl);
+            if (!split) kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
-            fp4::Product p;
+            if (split) tier->prompt_split(tl, n, ms.idx, ms.a4x, fp4::token_bytes(n, 2 * (int64_t) H), ms.gsx, ms.bounds, ms.tok, ms.dst, s);
+            ChunkExperts c;
+            c.H = H;
+            c.F = F;
+            c.E = E;
+            c.limit = L.exp_limit;
             if (tier) {
-                p.blobs = tier->prompt_tab(tl);
+                c.blobs = tier->prompt_tab(tl);
             } else {
-                p.base = L.experts;
-                p.stride = ex.blob;
+                c.base = L.experts;
+                c.stride = ex.blob;
             }
-            p.blk_off = ms.blk_off;
-            p.blocks = fp4::max_blocks(pairs, E);
-            p.n = E;
-            p.w_rows = 2 * F;
-            p.w_cols = H;
-            p.a4 = ms.a4x;
-            p.gs = ms.gsx;
-            p.bounds = ms.bounds;
-            p.ids = ms.tok;
-            p.tokens = n;
-            p.swiglu = true;   // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them
-            p.tail_off = kernels::moe::tail_offset(H, F);
-            uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
-            p.dst_f16 = h16;
-            p.ld_dst = F;
-            p.two = true;
-            fp4::run(p, s);
-            fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
-            fp4::Product d = p;
-            d.swiglu = false;
-            d.ids = nullptr;
-            d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
-            d.w_rows = H;
-            d.w_cols = F;
-            d.a4 = ms.a4h;
-            d.gs = ms.gsh;
-            d.tile_off = ms.tile_off;
-            d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);   // the pairs' rows as FP16, half the traffic of the combine's reads
-            d.dst = nullptr;
-            d.dst_ids = ms.dst;
-            d.ld_dst = H;
-            fp4::run(d, s);
+            c.a4x = ms.a4x;
+            c.gsx = ms.gsx;
+            c.bounds = ms.bounds;
+            c.tok = ms.tok;
+            c.tokens = n;
+            c.pairs = (int64_t) n * K;
+            c.tile_off = ms.tile_off;
+            c.blk_off = ms.blk_off;
+            c.h16 = reinterpret_cast<uint16_t*>(ms.gu);
+            c.a4h = ms.a4h;
+            c.gsh = ms.gsh;
+            c.y = reinterpret_cast<uint16_t*>(ms.y);
+            c.dst_ids = ms.dst;
+            chunk_experts(c, s);
+            if (split) tier->prompt_join(tl, c.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, sgate, ld, shared + (size_t) t0 * H, n, K, H, s);
+            kernels::moe::combine_f16(resid + (size_t) t0 * H, c.y, ms.wgt, sgate, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            if (off) tier->ring(tl, n, x, ms.idx, s);
+            if (off) tier->ring(tl, n, x, ms.idx, s, !chunk);   // a chunk's choices teach the placement nothing
             kernels::moe_plan(ms.idx, n, K, E, blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
@@ -498,7 +493,7 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
         {
             kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
-            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
+            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side, nullptr, L.shexp_limit);
             prod(m, L.down, wact(m, b.h, L.down.type, L.down.cols, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
@@ -777,7 +772,8 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         gemm(m, L.gate, b.g, T, s);
         if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
         gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, F, F, s);
+        if (L.shexp_limit > 0.0f) kernels::swiglu_after(b.g, b.u, L.gate.scale, L.up.scale, L.shexp_limit, b.h, T, F, F, s);
+        else kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, F, F, s);
         chunk_act(m, b.h, L.down.type, F, T, s);
         gemm(m, L.down, b.tmp, T, s);
         if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);

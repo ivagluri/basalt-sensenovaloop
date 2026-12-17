@@ -13,6 +13,10 @@ from serve.models.ling3 import Ling3
 FIX = Path(__file__).parent / "fixtures"
 TEMPLATE = (FIX / "ling3_chat_template.jinja").read_text(encoding="utf-8")
 GOLDEN = json.loads((FIX / "ling3_golden.json").read_text(encoding="utf-8"))
+# Ling-3.2-air's template and prompts its own tokenizer writes (apply_chat_template, preserve_thinking on and off,
+# picture and video parts)
+AIR_TEMPLATE = (FIX / "ling3air_chat_template.jinja").read_text(encoding="utf-8")
+AIR_GOLDEN = json.loads((FIX / "ling3air_golden.json").read_text(encoding="utf-8"))
 # as a dialect's parser takes them: the function, not its wrapper
 TOOLS = [{"name": "get_weather", "description": "Weather for a city.",
           "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
@@ -55,8 +59,40 @@ class Ling3DialectTest(unittest.TestCase):
                                                    **d.template_kwargs(case["kwargs"]))
                 self.assertEqual(text, case["prompt"])
 
-    def test_the_template_has_no_switch_for_earlier_reasoning(self):
-        self.assertEqual(Ling3().template_kwargs({"enable_thinking": False, "preserve_reasoning": False}), {"enable_thinking": False})
+    def test_airs_prompts_are_its_tokenizers_own(self):
+        d = Ling3()
+        for name, case in AIR_GOLDEN.items():
+            with self.subTest(name):
+                kw = dict(case["kwargs"])
+                if "preserve_thinking" in kw:   # as a request asks for it
+                    kw["preserve_reasoning"] = kw.pop("preserve_thinking")
+                text = d.template(AIR_TEMPLATE).render(case["messages"], tools=case["tools"], add_generation_prompt=True,
+                                                       **d.template_kwargs(kw))
+                self.assertEqual(text, case["prompt"])
+
+    def test_a_newline_follows_each_picture_as_airs_processor_writes(self):
+        from serve.service_prompt import ServicePrompt
+        d = Ling3()
+        marker = d.image_marker
+        user = "see " + marker + " here"          # a marker typed in a message stays text
+        prompt = "<role>HUMAN</role>" + marker + user + marker + "x"
+        a = len("<role>HUMAN</role>" + marker)
+        out, plain, cuts = ServicePrompt._splice(prompt, [(a, a + len(user))], [a + len(user)], marker, marker + d.image_suffix)
+        self.assertEqual(out, "<role>HUMAN</role>" + marker + "\n" + user + marker + "\nx")
+        self.assertEqual(plain, [(a + 1, a + 1 + len(user))])
+        self.assertEqual(cuts, [a + 1 + len(user)])
+
+    def test_video_text_is_airs_processor_text(self):
+        # processing_bailingmm2.py with use_interleaved_frame_timestamp: per group "<t seconds>" and its pads between the
+        # image markers, the groups between the video markers
+        self.assertEqual(Ling3().video_text([0.0, 1.5], 2),
+                         "<|video_start|><0.0 seconds><|vision_start|><|video_pad|><|video_pad|><|vision_end|>"
+                         "<1.5 seconds><|vision_start|><|video_pad|><|video_pad|><|vision_end|><|video_end|>")
+
+    def test_preserve_reasoning_is_airs_preserve_thinking(self):
+        self.assertEqual(Ling3().template_kwargs({"enable_thinking": False, "preserve_reasoning": False}),
+                         {"enable_thinking": False, "preserve_thinking": False})   # Air's switch; Tiny's template ignores it
+        self.assertEqual(Ling3().template_kwargs({"enable_thinking": True}), {"enable_thinking": True})
 
     def test_the_generation_prompt_opens_or_closes_the_thinking(self):
         d = Ling3()

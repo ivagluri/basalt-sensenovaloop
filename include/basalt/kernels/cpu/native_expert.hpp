@@ -43,6 +43,7 @@ struct NativeFmt {
                                         ///< EXL3: its six fp16 vectors suh_g svh_g suh_u svh_u suh_d svh_d
     size_t act_bytes = 0, h_bytes = 0;  ///< activation sizes (n_embd of gu_act, n_ff of d_act)
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
+    bool swiglu_after = false;          ///< with swiglu_limit: silu(gate) capped instead (swiglu.hpp); the caller sets it
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
 };

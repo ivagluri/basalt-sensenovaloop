@@ -22,6 +22,18 @@ def fp8_block_dequant(codes: np.ndarray, scales: np.ndarray, rows, ne0: int) -> 
     rows = np.asarray(rows)
     sr = scales[rows // FP8_BLOCK]                                     # [n, blocks along the row]
     return E4M3[codes] * np.repeat(sr, FP8_BLOCK, axis=1)[:, :ne0]
+
+
+def fp8b_rows(codes_at, scales_at, n_rows: int, ne0: int, row0: int, rows: int) -> np.ndarray:
+    """Rows [row0, row0 + rows) of an E4M3 [n_rows][ne0] matrix with its 128 x 128 block scales, as float32. `codes_at`
+    (path, offset); `scales_at` (path, offset, "F32" or "BF16")."""
+    (wp, wo), (sp, so, sdt) = codes_at, scales_at
+    sshape = (-(-n_rows // FP8_BLOCK), -(-ne0 // FP8_BLOCK))
+    ns = sshape[0] * sshape[1]
+    sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
+          else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
+    codes = np.fromfile(wp, dtype=np.uint8, count=rows * ne0, offset=wo + row0 * ne0).reshape(rows, ne0)
+    return fp8_block_dequant(codes, sc, np.arange(row0, row0 + rows), ne0)
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float32)
 CSF_FIXED, CSF_EXC = ".nvfp4_csf_fixed", ".nvfp4_csf_exceptions"
 

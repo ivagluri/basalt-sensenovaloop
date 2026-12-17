@@ -35,6 +35,10 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
     // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
     // is not run.
+    if (m.cs.cell0) {   // MLA's cells are counted apart from its rope positions (an image moves those: Session::rope_delta)
+        const int32_t c0[2] = {(int32_t) pos, 0};
+        cudaMemcpyAsync(m.cs.cell0, c0, sizeof c0, cudaMemcpyHostToDevice, s);
+    }
     const bool final_tap = taps && taps->final_norm && l1 == g.n_layers;   // the drafter's last feature: the final normed rows
     const bool last_read = read_last || st.mtp_kc != nullptr || final_tap ||
                            (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
@@ -192,7 +196,11 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
-    if (m.tier && !m.tier->prompt_begin(st.stream, err)) return false;
+    if (m.tier && paced && T <= TierExperts::handoff_rows() && m.tier->off_card()) {   // windows share the hand-off
+        err = "dense: a short prompt chunk read beside windows (prefill_beside_rows)";
+        return false;
+    }
+    if (m.tier && !m.tier->prompt_begin(st.stream, T, err)) return false;
     struct PromptEnd {   // on every way out: windows learn and promote again
         TierExperts* t;
         ~PromptEnd() {

@@ -61,6 +61,10 @@ struct CudaEncoder::Impl {
         __nv_bfloat16 *wqkv, *wo, *wup, *wdown;
     };
     int layers = 0, proj = 0, nmax = 0;
+    // the merger's middle width: Qwen3-VL's MLP 4E -> 4E -> proj (a tanh GELU); another width is the model's own projection
+    // after the merger's norm (a projection 4E -> the model's width -> its width with nn.GELU: exact)
+    int MH = 0;
+    bool own_proj = false;
     float eps = 1e-6f;
     // the tower's width, MLP width, head width and its padded row in q, k and v, and the values of a patch row
     int E = 1152, F = 4304, D = 72, DP = 80, PV = 768;
@@ -276,6 +280,9 @@ struct CudaEncoder::Impl {
         layers = h.layers;
         proj = h.proj;
         eps = h.eps;
+        const TensorRef* m0 = m.find("mm.0.weight");
+        MH = !hy4 && m0 && m0->ne.size() == 2 && m0->ne[0] == 4 * E ? (int) m0->ne[1] : 4 * E;
+        own_proj = MH != 4 * E;
         size_t cur = 0;
         auto take = [&](size_t bytes) { const size_t o = cur; cur += up(bytes); return o; };
         o_wpatch = take((size_t) E * 768 * 4);
@@ -285,10 +292,10 @@ struct CudaEncoder::Impl {
         o_postw = take((size_t) E * 4);
         o_postb = take(hy4 ? 0 : (size_t) E * 4);
         o_newline = take(hy4 ? (size_t) proj * 4 : 0);
-        o_bm0 = take((size_t) 4 * E * 4);
+        o_bm0 = take((size_t) MH * 4);
         o_bm2 = take((size_t) proj * 4);
-        o_wm0 = take((size_t) 4 * E * 4 * E * 2);
-        o_wm2 = take((size_t) 4 * E * proj * 2);
+        o_wm0 = take((size_t) 4 * E * MH * 2);
+        o_wm2 = take((size_t) MH * proj * 2);
         LO.assign(layers, {});
         for (LayerOff& y : LO) {
             y.ln1w = take(E * 4); y.ln1b = take(E * 4); y.ln2w = take(E * 4); y.ln2b = take(E * 4);
@@ -352,13 +359,13 @@ struct CudaEncoder::Impl {
             f32(o_postw, "v.post_ln.weight", E);
             f32(o_postb, "v.post_ln.bias", E);
         }
-        f32(o_bm0, "mm.0.bias", 4 * E);
+        f32(o_bm0, "mm.0.bias", MH);
         f32(o_bm2, "mm.2.bias", proj);
         if (hy4) {   // F32 convolutions in the file: the merge product's columns in merge order, bf16
             if (!hy4::merge_matrix(m, E, (uint16_t*) (image + o_wm0), er) || !hy4::out_matrix(m, E, proj, (uint16_t*) (image + o_wm2), er)) ok = false;
         } else {
-            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
-            b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
+            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * MH);
+            b16(o_wm2, "mm.2.weight", (int64_t) MH * proj);
         }
         for (int l = 0; ok && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
@@ -746,10 +753,10 @@ struct CudaEncoder::Impl {
         if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
         else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
         if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
-        if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
-        else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+        if (!gemm_bf16(act, wm0, g, m, MH, 4 * E)) return false;
+        if (hy4 || own_proj) launch_bias_gelu_erf(g, bm0, act, m, MH, stream);
+        else launch_bias_gelu(g, bm0, act, m, MH, stream);
+        if (!gemm_bf16(act, wm2, g, m, proj, MH)) return false;
         if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
         else launch_bias_copy(g, bm2, d_out, m, proj, stream);
         out.resize((size_t) out_rows * proj);

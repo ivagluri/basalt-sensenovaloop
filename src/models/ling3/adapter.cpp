@@ -60,8 +60,11 @@ public:
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "ling3"}; }
     PreTokenizer pretokenizer() const override { return kVariant.pretok; }
-    // the template's role markup (<role>HUMAN</role> ...) is text, not tokens: no turn token to name
-    model::TokenNames token_names() const override { return {{"<|role_end|>", "<|endoftext|>"}, "", "", "", "", ""}; }
+    // the template's role markup (<role>HUMAN</role> ...) is text, not tokens: no turn token to name. Ling-3.2-air's
+    // pictures and video groups as Qwen-VL's pads (the template's and its processor's); Tiny reads neither
+    model::TokenNames token_names() const override {
+        return {{"<|role_end|>", "<|endoftext|>"}, "", "<|image_pad|>", "<|video_pad|>", "", ""};
+    }
     program::grammar::ToolForm tool_form() const override { return tool_form_ling3(); }
     int max_slots() const override { return 64; }   // segments of one batch window
     int quality_window() const override { return 0; }

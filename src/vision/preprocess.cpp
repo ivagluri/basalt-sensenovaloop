@@ -219,6 +219,62 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
 
 Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(src, w, h); }
 
+Image resize_cv_cubic(const Image& s, int ow, int oh) {
+    constexpr int kScale = 1 << 11;   // INTER_RESIZE_COEF_SCALE
+    const auto coeffs = [](float x, short* c) {   // interpolateCubic, then saturate_cast<short>(c * 2048)
+        constexpr float A = -0.75f;
+        float f[4];
+        f[0] = ((A * (x + 1) - 5 * A) * (x + 1) + 8 * A) * (x + 1) - 4 * A;
+        f[1] = ((A + 2) * x - (A + 3)) * x * x + 1;
+        f[2] = ((A + 2) * (1 - x) - (A + 3)) * (1 - x) * (1 - x) + 1;
+        f[3] = 1.f - f[0] - f[1] - f[2];
+        for (int k = 0; k < 4; ++k) c[k] = (short) std::lrint(f[k] * kScale);
+    };
+    const auto taps = [&](int in, int out, std::vector<int>& at, std::vector<short>& w) {
+        const double scale = (double) in / out;
+        at.resize((size_t) out * 4);
+        w.resize((size_t) out * 4);
+        for (int o = 0; o < out; ++o) {
+            float f = (float) ((o + 0.5) * scale - 0.5);
+            const int s0 = (int) std::floor(f);
+            f -= (float) s0;
+            coeffs(f, &w[(size_t) o * 4]);
+            for (int k = 0; k < 4; ++k) at[(size_t) o * 4 + k] = std::clamp(s0 - 1 + k, 0, in - 1);   // replicated edges
+        }
+    };
+    std::vector<int> xs, ys;
+    std::vector<short> xw, yw;
+    taps(s.w, ow, xs, xw);
+    taps(s.h, oh, ys, yw);
+    std::vector<int32_t> rows((size_t) s.h * ow * 3);   // the horizontal pass of every source row, in fixed point
+    for (int y = 0; y < s.h; ++y)
+        for (int x = 0; x < ow; ++x)
+            for (int c = 0; c < 3; ++c) {
+                int32_t v = 0;
+                for (int k = 0; k < 4; ++k) v += (int32_t) s.rgb[((size_t) y * s.w + xs[(size_t) x * 4 + k]) * 3 + c] * xw[(size_t) x * 4 + k];
+                rows[((size_t) y * ow + x) * 3 + c] = v;
+            }
+    Image d;
+    d.w = ow;
+    d.h = oh;
+    d.rgb.resize((size_t) ow * oh * 3);
+    const float unit = 1.f / ((float) kScale * kScale);
+    for (int y = 0; y < oh; ++y) {
+        float b[4];
+        for (int k = 0; k < 4; ++k) b[k] = (float) yw[(size_t) y * 4 + k] * unit;
+        const int32_t* r[4];
+        for (int k = 0; k < 4; ++k) r[k] = &rows[(size_t) ys[(size_t) y * 4 + k] * ow * 3];
+        for (size_t j = 0; j < (size_t) ow * 3; ++j) {
+            // VResizeCubicVec_32s8u's order: s3 * b3, then s2, s1 and s0 multiplied and added
+            float v = (float) r[3][j] * b[3];
+            for (int k = 2; k >= 0; --k) v = std::fma((float) r[k][j], b[k], v);
+            const long q = std::lrint(v);
+            d.rgb[(size_t) y * ow * 3 + j] = (uint8_t) (q < 0 ? 0 : q > 255 ? 255 : q);
+        }
+    }
+    return d;
+}
+
 Image to_canvas(const Image& src, Size target) {
     return resize_bicubic(src, target.w, target.h);
 }
@@ -228,6 +284,13 @@ void normalize_planar(const Image& c, std::vector<float>& out) {
     out.resize(n * 3);
     for (size_t i = 0; i < n; ++i)
         for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] - 127.5f) / 127.5f;
+}
+
+void normalize_planar(const Image& c, std::vector<float>& out, const float mean[3], const float std[3]) {
+    const size_t n = (size_t) c.w * c.h;
+    out.resize(n * 3);
+    for (size_t i = 0; i < n; ++i)
+        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] * (1.0f / 255.0f) - mean[ch]) / std[ch];
 }
 
 void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, std::vector<float>& out) {

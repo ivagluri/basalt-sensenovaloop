@@ -31,6 +31,9 @@
 namespace basalt {
 class GgufFile;
 }
+namespace basalt::vision {
+struct VideoOptions;
+}
 namespace basalt::core {
 struct ConversationKv;
 struct ConversationKvReuse;
@@ -508,6 +511,9 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// The model's own video rules over the shared defaults (a request's fps, max_frames and max_tokens still apply
+    /// after): Ling 3.2's processor, its encoder's mean and std. Unchanged: Qwen3-VL's.
+    virtual void video_options(basalt::vision::VideoOptions& o) const { (void) o; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as

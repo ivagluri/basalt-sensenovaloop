@@ -92,7 +92,8 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
   A MiniCPM5 MoE checkpoint (model_type minicpm5_moe; tools/convert/checkpoint_minicpm5.py) converts to a minicpm5_moe
   pack: routed experts NVFP4, the other projections and the head Q8_0 (--head nvfp4: the head NVFP4); --drafter DIR adds
   openbmb's DSpark drafter (MiniCPM5-15B-A2.5B-DSpark) as dflash.* tensors.
-  A Ling 3.0 checkpoint (model_type bailing_hybrid, Ling-3.0-tiny; tools/convert/checkpoint_ling3.py) converts to a
+  A Ling 3 checkpoint (model_type bailing_hybrid, Ling-3.0-tiny; bailing_moe_v3_vl, Ling-3.2-air from its FP8 release,
+  with its vision tower; tools/convert/checkpoint_ling3.py) converts to a
   ling3 pack: routed experts NVFP4, the other projections and the head Q8_0 (--head nvfp4: the head NVFP4); --drafter DIR
   adds inclusionAI's UBTree drafter (Ling-3.0-tiny-UBTree) as dflash.* tensors.
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
@@ -157,8 +158,12 @@ Nanbeige's own GGUF weights
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
-  experts' gate and up) is written as Q6_K; everything else is copied byte for byte. --checkpoint DIR quantizes from the
+  experts' gate and up; in a ling3 pack also the KDA f/g, the MLA latent and the dense FFNs) is written as Q6_K;
+  everything else is copied byte for byte. --checkpoint DIR quantizes from the
   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
+    python3 tools/convert/convert.py --requant-head-nvfp4 PACK.basalt --checkpoint DIR --out MODEL.basalt [--workers N] [--force]
+  The Q8_0 head (output.weight) rounded once to NVFP4_PLANES from the checkpoint's BF16 lm_head.weight (checked against
+  PACK's head), as --head nvfp4 writes it in a conversion; everything else is copied byte for byte.
 
 Adding the drafter to a deepseek41 pack that exists
   --dspark FILE --into PACK.basalt --undo-dir DIR
@@ -202,7 +207,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, requant_dense, requant_head  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
 
@@ -662,6 +667,8 @@ def main():
     ap.add_argument("--base", metavar="PACK.basalt", help="with --graft-gguf: the Nanbeige pack converted from the BF16 checkpoint")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
+    ap.add_argument("--requant-head-nvfp4", metavar="PACK.basalt",
+                    help="copy PACK with its Q8_0 head rounded to NVFP4 from --checkpoint's BF16 lm_head")
     ap.add_argument("--checkpoint", metavar="DIR",
                     help="an NVFP4, FP4-Local, or ERNIE-5.5 safetensors checkpoint: with --sections-from, the language model is read from it; "
                          "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
@@ -793,6 +800,11 @@ def main():
         import checkpoint_nanbeige as N
         N.graft_gguf(a, die)
         return
+    if a.requant_head_nvfp4:
+        if a.requant_dense_q6k or a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2 or not a.checkpoint:
+            ap.error("--requant-head-nvfp4 takes --checkpoint (the BF16 head), --out, --workers and --force")
+        requant_head(a)
+        return
     if a.requant_dense_q6k:
         if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
@@ -881,7 +893,7 @@ def main():
             import checkpoint_minicpm5 as P   # --drafter: openbmb's DSpark drafter (MiniCPM5-15B-A2.5B-DSpark)
             P.build(a, Job, fingerprint, die)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "bailing_hybrid":
+        if checkpoint_model_type(Path(a.checkpoint)) in ("bailing_hybrid", "bailing_moe_v3_vl"):
             import checkpoint_ling3 as G   # --drafter: inclusionAI's UBTree drafter (Ling-3.0-tiny-UBTree)
             G.build(a, Job, fingerprint, die)
             return

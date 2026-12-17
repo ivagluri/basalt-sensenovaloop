@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 
 #include <string>
+#include <utility>
 
 namespace basalt::models::ling3 {
 
@@ -23,8 +24,9 @@ inline std::string validate_meta(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != kArch) return "architecture is '" + arch->s + "', this adapter requires 'ling3'";
+    if (!key(g, "attention.q_lora_rank")) return "missing ling3.attention.q_lora_rank";   // 0: no query rank (Ling 3.2)
     for (const char* k : {"block_count", "embedding_length", "feed_forward_length", "attention.head_count",
-                          "attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla",
+                          "attention.kv_lora_rank", "attention.key_length_mla",
                           "attention.value_length_mla", "rope.dimension_count", "ssm.conv_kernel", "kda.head_dim",
                           "expert_count", "expert_used_count", "expert_group_count", "expert_group_used_count",
                           "expert_feed_forward_length", "expert_shared_count", "leading_dense_block_count"})
@@ -38,6 +40,9 @@ inline std::string validate_meta(const GgufFile& g) {
     const MetaValue* kinds = key(g, "attention.head_count_kv");
     if (!kinds || kinds->items.size() != key_u(g, "block_count")) return "ling3.attention.head_count_kv: one entry a layer (1 MLA, 0 KDA)";
     if (!g.get("tokenizer.ggml.tokens")) return "missing tokenizer.ggml.tokens";
+    for (const char* k : {"swiglu_clamp_exp", "swiglu_clamp_shexp"})
+        if (const MetaValue* v = key(g, k); v && v->items.size() != key_u(g, "block_count"))
+            return std::string("ling3.") + k + ": one limit a layer";
     return {};
 }
 
@@ -64,7 +69,7 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.n_head = (int) key_u(g, "attention.head_count");
     o.context_length = (int64_t) key_u(g, "context_length");
     o.eps = (float) key(g, "attention.layer_norm_rms_epsilon")->num();
-    o.grid_positions = false;   // text only
+    o.grid_positions = false;   // text only (Ling 3.2: images, set with the mRoPE map below)
     const MetaValue* kinds = key(g, "attention.head_count_kv");
     o.kinds.resize((size_t) o.n_layers);
     for (int il = 0; il < o.n_layers; ++il)
@@ -81,6 +86,11 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.mla_nope = (int) key_u(g, "attention.key_length_mla") - o.mla_rope;
     o.mla_v = (int) key_u(g, "attention.value_length_mla");
     o.mla_theta = (float) key(g, "rope.freq_base")->num();
+    // the mRoPE split [T, H, W, 0] (Ling 3.2): the checkpoint's map puts H and W, interleaved, in the first H + W pairs
+    if (const MetaValue* sec = key(g, "rope.dimension_sections"); sec && sec->items.size() >= 3)
+        o.mla_mrope_hw = (int) (sec->items[1].u + sec->items[2].u);
+    // images (Ling 3.2's vision tower) at the checkpoint's centred grid positions; text only otherwise
+    o.grid_positions = o.grid_centred = o.mla_mrope_hw > 0;
     // the run's rotary settings (rope scaling, the longest context) read the dense stack's rope: MLA's
     o.rope.rot = o.mla_rope;
     o.rope.theta = o.mla_theta;
@@ -95,6 +105,10 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.moe_sigmoid = true;
     o.moe_scale = (float) key(g, "expert_weights_scale")->num();
     o.moe_shared_gate = false;
+    // Ling 3.2: SwiGLU limits a layer, applied after the activation (the converter's swiglu_clamp_exp / _shexp)
+    for (auto [k, v] : {std::pair{"swiglu_clamp_exp", &o.exp_limit}, std::pair{"swiglu_clamp_shexp", &o.shexp_limit}})
+        if (const MetaValue* a = key(g, k))
+            for (const MetaValue& x : a->items) v->push_back((float) x.num());
     err = o.check();
     return o;
 }

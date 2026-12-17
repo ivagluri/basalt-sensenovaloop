@@ -532,8 +532,10 @@ def requant_dense(a) -> None:
     gguf_off, _ = base.section("gguf")
     tensors = meta["tensors"]
     gguf_tensors = {n: info for n, info in tensors.items() if info.get("section", "gguf") == "gguf"}
+    if a.checkpoint and meta.get("arch") == "ling3":
+        die("a ling3 checkpoint is FP8: requantize from the pack's Q8_0 values (no --checkpoint)")
     try:
-        plan = S.DenseQ6K(gguf_tensors, a.checkpoint)
+        plan = S.DenseQ6K(gguf_tensors, a.checkpoint, meta.get("arch", ""))
     except S.ConvertError as e:
         die(str(e))
     if not plan.plan:
@@ -591,3 +593,101 @@ def requant_dense(a) -> None:
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {len(plan.plan)} tensors to Q6_K, {out.stat().st_size / (1 << 30):.3f} GiB,"
           f" max BF16-to-Q8_0 distance {plan.worst:.3f} steps -> {out}")
+
+
+def requant_head(a) -> None:
+    """BASE with its Q8_0 head rounded to NVFP4 from the checkpoint's BF16 lm_head (once, as `--head nvfp4` does in a
+    conversion): output.weight as NVFP4_PLANES and its tensor scale output.scale; every other section and tensor is
+    copied byte for byte. The BF16 rows are checked against the pack's Q8_0 head (within one Q8_0 step)."""
+    import multiprocessing
+    import numpy as np
+    import checkpoint_qwen35 as Q
+    out, src, ck = Path(a.out), Path(a.requant_head_nvfp4), Path(a.checkpoint or "")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    if not src.is_file() or not ck.is_dir():
+        die(f"missing input: {src if not src.is_file() else ck}")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    gguf_off, _ = base.section("gguf")
+    tensors = meta["tensors"]
+    head = tensors.get("output.weight")
+    if not head or head["type"] != "Q8_0" or "output.scale" in tensors:
+        die(f"{src}: the head is not a Q8_0 output.weight")
+    K, rows = head["shape"]
+    if rows % 128 or K % 64:
+        die(f"{src}: a head of {rows} x {K} does not fit NVFP4_PLANES (rows in 128s, 64-value groups)")
+    hf = None
+    for p in sorted(ck.glob("*.safetensors")):
+        h, b = S.read_safetensors_header(p)
+        if "lm_head.weight" in h:
+            t = h["lm_head.weight"]
+            hf = (str(p), b + t["data_offsets"][0], t["dtype"], t["shape"])
+    if hf is None or hf[2] != "BF16" or hf[3] != [rows, K]:
+        die(f"{ck}: no BF16 lm_head.weight of {rows} x {K}")
+    path, off = hf[0], hf[1]
+    for r in (0, rows // 2, rows - 1):   # the same matrix as the pack's head, row for row
+        x = S._bf16_to_f32(np.fromfile(path, "<u2", K, offset=off + r * K * 2)).reshape(1, K)
+        q8 = S.q8_0_values(np.fromfile(str(src), np.uint8, K // 32 * 34, offset=gguf_off + head["offset"] + r * K // 32 * 34))
+        step = np.abs(x).reshape(-1, 32).max(axis=1) / 127.0
+        if (np.abs(q8.reshape(1, K) - x).reshape(-1, 32).max(axis=1) > step + 1e-6).any():
+            die(f"{ck}: lm_head.weight row {r} is not the pack's head")
+    gs = Q.fp4q_global(Q._bf16_amax(path, off, (rows, K)))
+    order = sorted(tensors, key=lambda n: tensors[n]["offset"] if tensors[n].get("section", "gguf") == "gguf" else -1)
+    order = [n for n in order if tensors[n].get("section", "gguf") == "gguf"]
+    step = max(128, Q.ROWS_PER_JOB // K // 128 * 128)
+    jobs = [("fp4q", path, off, K, r, min(step, rows - r), float(gs)) for r in range(0, rows, step)]
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            for name in base.names():
+                if name == "meta":
+                    continue
+                if name != "gguf":
+                    o, size = base.section(name)
+                    job.file(name, src, o, size)
+                    continue
+                t0 = time.time()
+                codes, scales = [], []
+                for b in S.bounded_imap(pool, Q._job, iter(jobs), 8):
+                    if isinstance(b, str):
+                        die(f"lm_head.weight: {b}")
+                    codes.append(b[0])
+                    scales.append(b[1])
+                planes = b"".join(codes) + Q.nvfp4_scale_tiles(np.concatenate(scales)).tobytes()
+                parts, names = [], []
+                for n in order:
+                    if n == "output.weight":
+                        parts += [planes, np.array([gs], "<f4").tobytes()]
+                        names += [n, "output.scale"]
+                    else:
+                        parts.append((str(src), gguf_off + tensors[n]["offset"], tensors[n]["bytes"]))
+                        names.append(n)
+                offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
+                job._report("gguf", w.entries[-1][2], time.time() - t0)
+            new = {n: dict(tensors[n]) for n in tensors}
+            new["output.scale"] = {"type": "F32", "type_id": 0, "shape": [1], "bytes": 4}
+            for n, o in zip(names, offs):
+                new[n]["offset"] = o
+            new["output.weight"].update({"type": "NVFP4_PLANES", "type_id": 45, "bytes": len(planes)})
+            meta["tensors"] = new
+            meta["converter"] = {"tool": "tools/convert/convert.py"}
+            meta["head_requant"] = {
+                "from": {"path": src.name, "size": src.stat().st_size,
+                         "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src)},
+                "to": "NVFP4_PLANES", "source": "checkpoint BF16 lm_head.weight, rounded once", "tensor_scale": float(gs)}
+            job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: the head as NVFP4 ({len(planes) / (1 << 30):.3f} GiB, from {head['bytes'] / (1 << 30):.3f}), "
+          f"{out.stat().st_size / (1 << 30):.3f} GiB -> {out}")

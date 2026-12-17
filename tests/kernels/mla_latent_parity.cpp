@@ -90,10 +90,16 @@ double angle(int pos, int i, float theta) {
     const float inv = 1.0f / std::pow(theta, (float) (2 * i) / (float) kRope);
     return (double) ((float) pos * inv);
 }
+// the test's positions of cell c on axis a (T, H, W): all c without an mRoPE map, else H and W apart from T (and below 0
+// near the start, as an image's first rows can be)
+int axis_pos(int c, int a, int hw) { return hw == 0 ? c : a == 0 ? c : a == 1 ? c + 3 : c - 2; }
+// pair i's position under an mRoPE map of hw pairs (mla::prep / query's)
+int pair_pos(int c, int i, int hw) { return axis_pos(c, i < hw ? 1 + (i & 1) : 0, hw); }
 
-/// `P` cells already in the cache, `T` rows appended; `max_cells` sizes the launch. Returns attend's rows.
-std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
-    constexpr int qr = 256, nope = 128, v = 128;
+/// `P` cells already in the cache, `T` rows appended; `max_cells` sizes the launch; `qr` the query's rank (0: none, Ling
+/// 3.2), `hw` the mRoPE map's H/W pairs. Returns attend's rows.
+std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed, int qr = 256, int hw = 0) {
+    constexpr int nope = 128, v = 128;
     constexpr float eps = 1e-6f, theta = 6e6f;
     const int ld = qr + kRow, n_cells = P + T;
     const float scale = 1.0f / std::sqrt((float) (nope + kRope));
@@ -111,7 +117,8 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
     for (float& a : qb) a = r.next();
     for (float& a : gate) a = 3.0f * r.next();
     std::vector<int32_t> pos((size_t) n_cells * 3);
-    for (int c = 0; c < n_cells; ++c) pos[(size_t) c * 3] = pos[(size_t) c * 3 + 1] = pos[(size_t) c * 3 + 2] = c;
+    for (int c = 0; c < n_cells; ++c)
+        for (int a = 0; a < 3; ++a) pos[(size_t) c * 3 + a] = axis_pos(c, a, hw);
     const int32_t first0[2] = {0, 0}, firstP[2] = {P, 0};
 
     float* d_x = dev(x);
@@ -125,7 +132,7 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
     int32_t* d_first0 = dev(std::vector<int32_t>(first0, first0 + 2));
     int32_t* d_firstP = dev(std::vector<int32_t>(firstP, firstP + 2));
     float *d_qa = nullptr, *d_qcur = nullptr, *d_olat = nullptr, *d_y = nullptr, *d_work = nullptr;
-    cudaMalloc(&d_qa, (size_t) n_cells * qr * sizeof(float));
+    cudaMalloc(&d_qa, (size_t) n_cells * (qr > 0 ? qr : 1) * sizeof(float));
     cudaMalloc(&d_qcur, (size_t) T * heads * kRow * sizeof(float));
     cudaMalloc(&d_olat, (size_t) T * heads * kLatent * sizeof(float));
     cudaMalloc(&d_y, (size_t) T * heads * v * sizeof(float));
@@ -141,10 +148,10 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
         uint8_t* d_cache = nullptr;
         cudaMalloc(&d_cache, bytes);
         cudaMemset(d_cache, 0xff, bytes);
-        if (P > 0) mla::prep(d_x, ld, P, qr, d_qn, d_kvn, eps, d_pos, d_first0, theta, d_qa, (uint16_t*) d_cache, 0, cs);
+        if (P > 0) mla::prep(d_x, ld, P, qr, d_qn, d_kvn, eps, d_pos, d_first0, theta, d_qa, (uint16_t*) d_cache, 0, cs, {}, hw);
         mla::prep(d_x + (size_t) P * ld, ld, T, qr, d_qn, d_kvn, eps, d_pos + (size_t) P * 3, d_firstP, theta, d_qa + (size_t) P * qr,
-                  (uint16_t*) d_cache, 0, cs);
-        mla::query(d_qb, d_kb, d_pos + (size_t) P * 3, theta, T, heads, nope, d_qcur, 0);
+                  (uint16_t*) d_cache, 0, cs, {}, hw);
+        mla::query(d_qb, d_kb, d_pos + (size_t) P * 3, theta, T, heads, nope, d_qcur, 0, hw);
         mla::attend(d_qcur, (const uint16_t*) d_cache, d_firstP, T, heads, max_cells, scale, d_work, d_olat, 0, cs);
         mla::heads_out(d_olat, d_vb, d_gate, T, heads, v, d_y, 0);
         const cudaError_t launched = cudaGetLastError(), ran = cudaDeviceSynchronize();
@@ -175,11 +182,11 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
         double sq = 0, sl = 0;
         for (int i = 0; i < qr; ++i) sq += (double) row[i] * row[i];
         for (int i = 0; i < kLatent; ++i) sl += (double) row[qr + i] * row[qr + i];
-        const double qs = 1.0 / std::sqrt(sq / qr + eps), ls = 1.0 / std::sqrt(sl / kLatent + eps);
+        const double qs = qr > 0 ? 1.0 / std::sqrt(sq / qr + eps) : 0.0, ls = 1.0 / std::sqrt(sl / kLatent + eps);
         for (int i = 0; i < qr; ++i) ref_qa[(size_t) c * qr + i] = row[i] * qs * q_norm[i];
         for (int i = 0; i < kLatent; ++i) ref_cell[(size_t) c * kRow + i] = row[qr + i] * ls * kv_norm[i];
         for (int i = 0; i < kRope / 2; ++i) {
-            const double ang = angle(c, i, theta);
+            const double ang = angle(pair_pos(c, i, hw), i, theta);
             const double a = row[qr + kLatent + 2 * i], b = row[qr + kLatent + 2 * i + 1];
             ref_cell[(size_t) c * kRow + kLatent + 2 * i] = a * std::cos(ang) - b * std::sin(ang);
             ref_cell[(size_t) c * kRow + kLatent + 2 * i + 1] = b * std::cos(ang) + a * std::sin(ang);
@@ -204,7 +211,7 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
                 qc[l] = acc;
             }
             for (int i = 0; i < kRope / 2; ++i) {
-                const double ang = angle(P + t, i, theta);
+                const double ang = angle(pair_pos(P + t, i, hw), i, theta);
                 const double a = q[nope + 2 * i], b = q[nope + 2 * i + 1];
                 qc[kLatent + 2 * i] = a * std::cos(ang) - b * std::sin(ang);
                 qc[kLatent + 2 * i + 1] = b * std::cos(ang) + a * std::sin(ang);
@@ -245,7 +252,7 @@ std::vector<float> run(int heads, int P, int T, int max_cells, uint64_t seed) {
             for (int i = kLatent; i < kRow; ++i) q_lat[r * kRow + (size_t) i] = -7.0f;
         float* d_q2 = dev(q_lat);
         float* d_ones = dev(ones);
-        mla::query(d_qb, nullptr, d_pos + (size_t) P * 3, theta, T, heads, nope, d_q2, 0);
+        mla::query(d_qb, nullptr, d_pos + (size_t) P * 3, theta, T, heads, nope, d_q2, 0, hw);
         mla::heads_out(d_olat, d_vb, d_ones, T, heads, v, d_y, 0);      // sigmoid(1e4) is 1: the products alone
         mla::heads_out(d_olat, nullptr, d_gate, T, heads, v, d_y, 0);
         cudaDeviceSynchronize();
@@ -444,6 +451,17 @@ int main() {
                                  c = run(heads, 200, 7, mla::kMaxCells, 99);
         check(same(a, b) && same(a, c), heads == 16 ? "16 heads: attend's bits do not depend on max_cells"
                                                     : "8 heads: attend's bits do not depend on max_cells");
+    }
+    // Ling 3.2: 32 heads, no query rank, the mRoPE map (H and W apart from T, negative near the start), a window and a
+    // prompt's chunk on the tensor cores, across 8,192, 32,768 and 131,072 cells; the widest launch's last cells (the
+    // merge of 1 head a block, position 262,143); a window's bits whatever the launch is sized for
+    for (const Case c : {Case{0, 1, 4096}, Case{0, 3, 4096}, Case{0, 4, 4096}, Case{0, 65, 4096}, Case{60, 6, 4096}, Case{200, 7, 4096},
+                         Case{8190, 5, 16384}, Case{32766, 3, 65536}, Case{131070, 3, 262144}})
+        run(32, c.P, c.T, c.max_cells, seed++, 0, 24);
+    run(32, mla::kMaxCells - 2, 2, mla::kMaxCells, seed++, 0, 24);
+    {
+        const std::vector<float> a = run(32, 200, 7, 4096, 77, 0, 24), b = run(32, 200, 7, mla::kMaxCells, 77, 0, 24);
+        check(same(a, b), "32 heads: attend's bits do not depend on max_cells");
     }
     for (int heads : {16, 8}) run_segs(heads, seed++);
     for (int first : {70, 60}) run_tree(16, first, seed++);

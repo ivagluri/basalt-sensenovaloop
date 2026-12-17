@@ -43,6 +43,11 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
 
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);
+/// OpenCV's resize with INTER_CUBIC on 8-bit RGB (Ling 3.2's video frames): Keys' cubic (A = -0.75) at the
+/// pixel-centre mapping, edges replicated, no antialiasing; the horizontal pass in OpenCV's 11-bit fixed point, the
+/// vertical one in float with round-to-even as its vector path computes it. Bitwise OpenCV's own code; a build with
+/// Intel IPP (x86 wheels) rounds 5% of the values one level apart.
+Image resize_cv_cubic(const Image& src, int w, int h);
 
 /// The canvas size for a w x h picture: a multiple of patch * merge, within [min_tokens, max_tokens] merged tokens.
 Size fit_size(int w, int h, const Geometry& g);
@@ -52,6 +57,8 @@ Image to_canvas(const Image& src, Size target);
 
 /// The canvas as planar float [3][h][w], (v - 127.5) / 127.5: the processor's fused rescale and normalise with mean and std 0.5.
 void normalize_planar(const Image& canvas, std::vector<float>& out);
+/// The same with a processor's per-channel mean and std: (v / 255 - mean) / std (CLIP's, Ling 3.2's tower).
+void normalize_planar(const Image& canvas, std::vector<float>& out, const float mean[3], const float std[3]);
 
 /// Patch rows [n_patches][3 * patch * patch] (channel, row, column order), the patches in merge order: for each
 /// 2x2 group of patches in raster order, its (dy, dx) patches.  `planar` as from normalize_planar.

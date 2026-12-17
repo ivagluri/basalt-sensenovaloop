@@ -189,6 +189,7 @@ struct ChunkScratch {
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
+    int32_t* cell0 = nullptr;                     // MLA: {the chunk's first cell, 0} (its rope positions are pos's)
 };
 
 struct SessionState;
