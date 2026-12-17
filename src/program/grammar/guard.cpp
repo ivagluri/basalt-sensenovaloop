@@ -101,7 +101,8 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
                 else if (blocks && key == form.answer_open) out.answer_open = (int32_t) id;
             }
             if (ty == 5) continue;
-            if (ty == 6) {   // a tool trigger may span a byte-fallback newline
+            if (ty == 6) {   // a tool trigger may span a byte-fallback newline (a model whose form says so)
+                if (!tform.byte_fallback_text) continue;
                 const int byte = tokenizer::fallback_byte(key);
                 if (byte < 0) { err = "token_type.json: a byte-fallback token that is not <0xNN>"; return false; }
                 b.assign(1, (char) byte);

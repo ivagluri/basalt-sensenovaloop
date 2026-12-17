@@ -21,13 +21,22 @@ int run_grammar_guard_test() {
         CHECK(!vocab_from_pack(kVocab, "{}", 14, {}, bad, err));
     }
 
-    {
-        PackVocab fallback;
+    {   // byte-fallback tokens are text only for a form that says so (Nanbeige's); never for the others (Gemma 4's)
+        const char* vj = R"({"<tool_call>":0,"<0x0A>":1,"<function=":2,"<0xFF>":3})";
+        PackVocab plain;
         std::string err;
-        CHECK(vocab_from_pack(R"({"<tool_call>":0,"<0x0A>":1,"<function=":2,"<0xFF>":3})", "[4,6,1,6]", 4, {}, fallback, err));
+        CHECK(vocab_from_pack(vj, "[4,6,1,6]", 4, {}, plain, err));
+        CHECK(plain.vocab->bytes(1).empty() && plain.vocab->bytes(3).empty());
+        const ToolForm saved = tool_form();
+        ToolForm f = saved;
+        f.byte_fallback_text = true;
+        set_tool_form(f);
+        PackVocab fallback;
+        CHECK(vocab_from_pack(vj, "[4,6,1,6]", 4, {}, fallback, err));
         CHECK(fallback.vocab->bytes(1) == "\n");
         CHECK(fallback.vocab->bytes(3) == "\xFF");
         CHECK(!vocab_from_pack(R"({"<0xGG>":0})", "[6]", 1, {}, fallback, err));
+        set_tool_form(saved);
     }
 
     const std::string jo = R"({"kind":"json_object"})";

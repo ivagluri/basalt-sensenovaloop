@@ -269,7 +269,9 @@ meant to be inert for the models Basalt ships. By the model that needed it:
 
 - The dense stack repeats the whole layer stack with the output norm between passes; the qwen35 loader accepts Q4_K, Q5_K and
   Q6_K projections (run on MMQ, as Q8_0); the converter's `Drafter` accepts a DFlash 2 drafter of only full-attention
-  layers; `--graft-gguf` copies a Nanbeige GGUF's blocks into a pack. Each is off for every other model.
+  layers; `--graft-gguf` copies a Nanbeige GGUF's blocks into a pack; its byte-fallback tokens are text to the tool grammar
+  and the script filter (`ToolForm::byte_fallback_text`, set by `qwen35::Variant::byte_fallback_text`), so a trigger spelled
+  with a byte newline matches. Each is off for every other model.
 
 ### Ling-3.0-tiny
 
