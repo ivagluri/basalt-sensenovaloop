@@ -77,11 +77,11 @@ public:
         return has_drafter(o.model) ? kDraftSpec : 0;
     }
 
+    // fp16 only: the latent attention's cells
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16") {
-            basalt::log::error("basalt ling3", "--kv %s: fp16 only (the latent attention's cells)", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt ling3")) return code;
         // without a drafter --spec only sizes the windows a caller fills itself (basalt-bench's KLD gate verifies rows in
         // windows); with the UBTree drafter it is the tree's nodes, the anchor among them
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {

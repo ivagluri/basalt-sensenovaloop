@@ -51,11 +51,10 @@ public:
     program::GpuModes gpu_modes() const override { return program::GpuModes{0, 0, 0}; }
     int planned_spec(const program::CommonOptions&) const override { return 0; }
 
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8") {
-            basalt::log::error("basalt lfm3", "--kv %s: fp16 (the default) or int8", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt lfm3")) return code;
         // no drafter: --spec only sizes the windows a caller fills itself (basalt-bench's KLD gate verifies rows in windows)
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
             basalt::log::error("basalt lfm3", "--spec %d: 0 to 16 rows a window (the model has no drafter)", o.spec);
