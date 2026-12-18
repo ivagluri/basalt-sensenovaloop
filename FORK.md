@@ -328,7 +328,9 @@ meant to be inert for the models Basalt ships. By the model that needed it:
   nearly one path) still ran with the tree's masks in a batch window. LFM3, MiniCPM5, Nanbeige and SenseNova write the
   same greedy ids as on the production image; no Qwen3.8 UBTree pack was at hand to run.
 - Serve gains a draft rule a model opts into (`ModelSession::solo_draft_arms`, `SoloSpecPolicy` in `src/program/serve/batch_plan.hpp`): a lone
-  conversation drafts only while its drafts pay at its depth. Only Ling turns it on.
+  conversation drafts only while its drafts pay at its depth. Only Ling turns it on, and for it this rule stands in for
+  upstream's `DraftPolicy::draft_next` (v0.9.0: stop drafting while plain rounds are faster, every model): on Ling's
+  chat decode upstream's rule alone was 13% slower.
 - Two changes for a block drafter that attends the whole context, opted into by `qwen35::Variant::drafter_cells`
   (`dense::Options::drafter_cells`; MiniCPM5's DSpark, Nanbeige's DFlash2, Ling's UBTree): the drafter's cells come from
   the KV pool by position and are parked and restored with the conversation's cells, not reserved and checkpointed
@@ -338,9 +340,10 @@ meant to be inert for the models Basalt ships. By the model that needed it:
 
 ### Ling-3.2-air
 
-- Experts 2560 x 768 on the cards' tiles (gate/up and down forms, a 512-expert plan) and a SwiGLU limited after the
-  activation (`NativeExpertLayout::swiglu_after`, the CPU pool's `SwiGlu::after`, the prompt GEMM's epilogue, the
-  shared expert's `dense_ops::swiglu_after`); the existing limit (before the activation) is unchanged.
+- Experts 2560 x 768 on the cards' tiles (gate/up and down forms; the 512-expert plan is upstream's since v0.9.0) and a
+  SwiGLU limited after the activation (`NativeExpertLayout::swiglu_after`, the CPU pool's `SwiGlu::after`, the prompt
+  GEMM's epilogue, the shared expert's `dense_ops::swiglu_after`); the existing limit (before the activation) is
+  unchanged.
 - Latent attention without query compression, a three-axis rotation (`mla::prep` / `query` take the H/W pair count),
   cells to 262,144 (merges of 2 and 1 heads a block), and a prompt chunk's first cell apart from its rope positions.
 - Pictures at the checkpoint's centred positions (`Geometry::grid_centred`); the projector's mean/std and pixel
@@ -361,7 +364,8 @@ meant to be inert for the models Basalt ships. By the model that needed it:
 
 ## Keeping up with Basalt
 
-The fork is Basalt's release plus its own commits. At an upstream point release it takes (not necessarily every one),
+The fork is Basalt's release plus its own commits; its base is Basalt v0.9.0 (synced 2026-12-18). At an upstream point
+release it takes (not necessarily every one),
 the fork's commits are rebased onto the release tag as a new branch, and `main` moves forward to it with a merge that
 keeps the rebased tree (`git merge -s ours` of the old `main`), so nothing is force-pushed. Before a sync reaches
 production: the build and the full test suite, the smoke test of every pack against the previous build, the fork
@@ -377,8 +381,10 @@ The places below don't, so each sync goes through them by hand. `OLD..NEW` is th
    adapters of their own (`src/models/{lfm3,minicpm5_moe,ling3}/adapter.cpp`) and inherit nothing from qwen35's, so a
    new or changed method compiles without them and quietly takes the default. For each one qwen35's adapter overrides,
    add the right version to those three. SenseNova and Nanbeige go through `qwen35::make_variant_adapter` and inherit
-   qwen35's answer: check it is right for a looped stack and for Nanbeige's repeated one. Due at the next sync:
-   `kv_formats()` (#2595: LFM3 and MiniCPM5 fp16 and int8, Ling fp16) and `plan_memory()` (#2604).
+   qwen35's answer: check it is right for a looped stack and for Nanbeige's repeated one. Done at v0.9.0:
+   `kv_formats()` (LFM3, MiniCPM5 and Nanbeige fp16 and int8, Ling fp16; SenseNova takes qwen35's list, nvfp4 and k8v5
+   included) and `plan_memory()` (no dry run for the own adapters, and the variants opt out of qwen35's, which reads
+   the stored stack, not the visits).
 2. **Copied upstream code.** The dense stack's expert tier (`src/dense/tier.cpp`, `src/kernels/cuda/dense_ops_tier.cuh`)
    is a copy of Gemma 4's hand-off. `git log OLD..NEW -- src/models/gemma4/experts.cpp src/models/gemma4/kernels/glue.cu`:
    carry any fix there into the copy.
@@ -391,12 +397,18 @@ The places below don't, so each sync goes through them by hand. `OLD..NEW` is th
    `if(BASALT_MODEL_...)` in `cmake/model_libs.cmake` and `cmake/programs.cmake`, the model lists in `data/flags.toml`
    (then `tools/flags/gen.py`: an upstream model added to the built-in list moves every flag's bits),
    `VARIANTS` in `tools/check_model_layering.py` and the `case` in `tools/check_model_layering.sh` (the two must agree).
-5. **Fork changes in shared code stay off for upstream's models.** Each is behind a switch only fork models turn on:
+5. **The dense stack's pool sizing.** Upstream sizes the KV pool from `pool_cells`, `position_bytes` and
+   `kv_floor_shape` (`src/dense/model.cpp`; the `--gpu-plan` dry run reads them too), which count attention layers. The
+   fork adds latent-attention cells (Ling) and a whole-context drafter's pooled rings (`pooled_rings` in
+   `src/dense/internal.hpp`). A new sizing function there, or a change to one, needs the same.
+6. **Fork changes in shared code stay off for upstream's models.** Each is behind a switch only fork models turn on:
    `qwen35::Variant` (`one_card`, `no_qk_norm`, `tier`, `byte_fallback_text`, `drafter_cells`, `pretok`, `geometry`),
    `ModelSession::solo_draft_arms` (on for KDA layers with a block drafter), and the dense stack's layer kinds (KDA,
    latent attention, short convolutions), which only fork packs carry. A model upstream adds on qwen35's adapter or the
    dense stack must come up with none of them on. New fork work in shared code follows the same rule: a switch, off by
-   default, and the greedy ids of upstream's packs unchanged.
+   default, and the greedy ids of upstream's packs unchanged. Compare those with `--reproducible`: upstream's draft
+   policy times its rounds, so two builds of different speed draft differently (Inkling 2 Mini moved at v0.9.0 without
+   it, and matched with it).
 
 ## Licences and credits
 
