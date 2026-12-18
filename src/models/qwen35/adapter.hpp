@@ -30,6 +30,8 @@ struct Variant {
     bool byte_fallback_text = false;                  ///< grammar::ToolForm::byte_fallback_text
     /// A block drafter that attends the whole context keeps its cells by position (dense::Options::drafter_cells).
     bool drafter_cells = false;
+    /// The --kv formats, default first, when they are not qwen35's (ModelAdapter::kv_formats); empty: qwen35's.
+    model::KvFormats kv;
     std::string (*validate)(const GgufFile&) = nullptr;
     /// The dense stack's geometry from the pack (qwen35's geometry() and what the variant lays over it); empty err when whole.
     dense::Geometry (*geometry)(const GgufFile&, std::string& err) = nullptr;

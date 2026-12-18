@@ -15,6 +15,7 @@ std::unique_ptr<model::ModelAdapter> make_adapter() {
         v.no_qk_norm = true;
         v.byte_fallback_text = true;   // its tool markup's newline is a byte-fallback token
         v.drafter_cells = true;
+        v.kv = {{"fp16"}, {"int8"}};   // nvfp4 and k8v5 need 256-wide heads; Nanbeige's are 128
         v.mtp_spec = 0;
         v.validate = validate_meta;
         v.geometry = geometry;

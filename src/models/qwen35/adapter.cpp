@@ -51,7 +51,10 @@ public:
         return has_drafter(o.model) ? default_spec(o.model) : 0;
     }
 
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
+    model::KvFormats kv_formats() const override {
+        if (variant_ && !variant_->kv.empty()) return variant_->kv;
+        return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}};
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
